@@ -4,6 +4,8 @@ version = "0.3.0"
 edition = "2021"
 description = "A fast, cross-platform universal package manager"
 authors = ["nees"]
+repository = "https://github.com/broisnees/zap"
+license = "MIT"
 
 [dependencies]
 # CLI and TUI

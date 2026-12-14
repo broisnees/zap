@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use crate::download::{self, Checksum, DownloadItem};
 
-const REPO: &str = "broisnischal/zap";
+const REPO: &str = "broisnees/zap";
 const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Debug, Clone, Deserialize)]

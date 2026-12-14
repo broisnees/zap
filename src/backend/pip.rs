@@ -1,7 +1,11 @@
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
+use colored::Colorize;
+use futures::StreamExt;
 use serde::Deserialize;
+use std::collections::HashSet;
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 
 use super::util::{self, command_exists};
 use super::{
@@ -9,9 +13,24 @@ use super::{
     InstallResult, Package, PackageExtra, PackageManager,
 };
 
-/// pip package manager backend for Python packages
+/// pip package manager backend for Python packages.
+///
+/// What "install a Python package" means depends on the interpreter:
+/// - inside a virtualenv/conda env: plain `pip install` into that env;
+/// - on an OS-managed Python (PEP 668 — Debian/Ubuntu 23.04+, Fedora 38+,
+///   Arch, Homebrew…): pip refuses to touch it, so command-line apps go
+///   through **pipx** (one isolated env per app) and system libraries are left
+///   to the OS package manager;
+/// - anywhere else: `pip install --user`.
 pub struct PipBackend {
     client: reqwest::Client,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PyMode {
+    Venv,
+    Managed,
+    User,
 }
 
 #[derive(Debug, Deserialize)]
@@ -25,6 +44,13 @@ struct PipOutdated {
     name: String,
     version: String,
     latest_version: String,
+}
+
+/// One row of `pip list --format=json`.
+#[derive(Debug, Deserialize)]
+struct PipListed {
+    name: String,
+    version: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -52,7 +78,9 @@ impl PipBackend {
         }
 
         let client = reqwest::Client::builder()
-            .user_agent("zap/0.1.0")
+            .user_agent(concat!("zap/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(20))
             .build()
             .context("Failed to create HTTP client")?;
 
@@ -67,52 +95,119 @@ impl PipBackend {
         }
     }
 
+    /// Detected once per run (one interpreter start), then cached.
+    fn mode() -> PyMode {
+        static MODE: OnceLock<PyMode> = OnceLock::new();
+        *MODE.get_or_init(|| {
+            if std::env::var_os("VIRTUAL_ENV").is_some() || std::env::var_os("CONDA_PREFIX").is_some() {
+                return PyMode::Venv;
+            }
+            let Some(python) = detect_python_command() else { return PyMode::User };
+            const PROBE: &str = "import os,sys,sysconfig\n\
+                print('venv' if sys.prefix != sys.base_prefix else \
+                ('managed' if os.path.isfile(os.path.join(sysconfig.get_path('stdlib'), 'EXTERNALLY-MANAGED')) else 'user'))";
+            let out = Command::new(python).args(["-c", PROBE]).stderr(Stdio::null()).output();
+            match out.as_ref().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()) {
+                Ok(m) if m == "venv" => PyMode::Venv,
+                Ok(m) if m == "managed" => PyMode::Managed,
+                _ => PyMode::User,
+            }
+        })
+    }
+
+    /// `pip list --format=json [extra]` → (name, version).
+    fn pip_list(extra: &[&str]) -> Vec<(String, String)> {
+        let out = Command::new(Self::get_pip_cmd())
+            .args(["list", "--format=json", "--disable-pip-version-check"])
+            .args(extra)
+            .stderr(Stdio::null())
+            .output();
+        match out {
+            Ok(o) if o.status.success() => serde_json::from_slice::<Vec<PipListed>>(&o.stdout)
+                .map(|rows| rows.into_iter().map(|r| (r.name, r.version)).collect())
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Apps installed with pipx → (name, version). Empty without pipx.
+    fn pipx_list() -> Vec<(String, String)> {
+        if !command_exists("pipx") {
+            return Vec::new();
+        }
+        Command::new("pipx")
+            .args(["list", "--json"])
+            .stderr(Stdio::null())
+            .output()
+            .map(|o| parse_pipx_list(&String::from_utf8_lossy(&o.stdout)))
+            .unwrap_or_default()
+    }
+
+    async fn latest_on_pypi(&self, name: &str) -> Option<String> {
+        let url = format!("https://pypi.org/pypi/{name}/json");
+        let resp = self.client.get(&url).send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        resp.json::<PyPISearchResult>().await.ok().map(|r| r.info.version)
+    }
+
+    /// Outdated pipx apps: their versions come from `pipx list --json` (one
+    /// process); latest versions from PyPI, 8 requests in flight.
+    async fn pipx_outdated(&self) -> Vec<Package> {
+        let apps = Self::pipx_list();
+        futures::stream::iter(apps)
+            .map(|(name, have)| async move {
+                let latest = self.latest_on_pypi(&name).await?;
+                util::is_newer(&latest, &have).then(|| {
+                    let mut p = Package::new(name, latest);
+                    p.installed = true;
+                    p.extra.current_version = Some(have);
+                    p.extra.origin = Some("pipx".into());
+                    p
+                })
+            })
+            .buffer_unordered(8)
+            .filter_map(|p| async move { p })
+            .collect()
+            .await
+    }
+
+    fn pip_outdated(extra: &[&str]) -> Result<Vec<Package>> {
+        let output = Command::new(Self::get_pip_cmd())
+            .args(["list", "--outdated", "--format=json", "--disable-pip-version-check"])
+            .args(extra)
+            .output()
+            .context("Failed to check for updates")?;
+        if !output.status.success() {
+            anyhow::bail!(
+                "pip list --outdated failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        parse_outdated_json(&String::from_utf8_lossy(&output.stdout))
+    }
+
     async fn search_pypi(&self, query: &str) -> Result<Vec<Package>> {
-        // PyPI's search API was deprecated, so we use the JSON API for specific packages
-        // For search, we'll try the package directly or use pip search fallback
+        // PyPI has no search API any more; look the name up directly.
         let url = format!("https://pypi.org/pypi/{}/json", query);
 
         if let Ok(response) = self.client.get(&url).send().await {
             if response.status().is_success() {
                 if let Ok(result) = response.json::<PyPISearchResult>().await {
-                    return Ok(vec![Package {
-                        name: result.info.name,
-                        version: result.info.version,
-                        description: result.info.summary,
-                        popularity: 0.0,
-                        installed: false,
-                        maintainer: result.info.author,
-                        url: result.info.home_page.or(result.info.project_url),
-                        extra: PackageExtra {
-                            license: result.info.license.map(|l| vec![l]).unwrap_or_default(),
-                            ..Default::default()
-                        },
-                    }]);
+                    return Ok(vec![pypi_package(result.info)]);
                 }
             }
         }
-
-        // Fallback: search using pip index
-        // Note: pip search is disabled on pypi.org, but we can try partial matches
         Ok(vec![])
     }
 
-    fn parse_pip_list(&self, output: &str) -> Vec<(String, String)> {
-        let mut packages = vec![];
-
-        for line in output.lines() {
-            // Skip header
-            if line.starts_with("Package") || line.starts_with("-") || line.is_empty() {
-                continue;
-            }
-
-            let parts: Vec<_> = line.split_whitespace().collect();
-            if parts.len() >= 2 {
-                packages.push((parts[0].to_string(), parts[1].to_string()));
-            }
-        }
-
-        packages
+    fn installed_names(&self) -> HashSet<String> {
+        self.list_installed()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(n, _)| normalize(&n))
+            .collect()
     }
 }
 
@@ -132,180 +227,266 @@ impl PackageManager for PipBackend {
         }
 
         let mut packages = self.search_pypi(query).await?;
-
-        // Check which are installed
-        for pkg in &mut packages {
-            pkg.installed = self.is_installed(&pkg.name).unwrap_or(false);
+        if !packages.is_empty() {
+            let installed = self.installed_names();
+            for pkg in &mut packages {
+                pkg.installed = installed.contains(&normalize(&pkg.name));
+            }
         }
-
         Ok(packages)
     }
 
     async fn info(&self, packages: &[&str]) -> Result<Vec<Package>> {
-        let mut results = vec![];
-
-        for pkg_name in packages {
-            let url = format!("https://pypi.org/pypi/{}/json", pkg_name);
-
-            if let Ok(response) = self.client.get(&url).send().await {
-                if response.status().is_success() {
-                    if let Ok(result) = response.json::<PyPISearchResult>().await {
-                        let mut pkg = Package {
-                            name: result.info.name,
-                            version: result.info.version,
-                            description: result.info.summary,
-                            popularity: 0.0,
-                            installed: false,
-                            maintainer: result.info.author,
-                            url: result.info.home_page.or(result.info.project_url),
-                            extra: PackageExtra {
-                                license: result.info.license.map(|l| vec![l]).unwrap_or_default(),
-                                ..Default::default()
-                            },
-                        };
-                        pkg.installed = self.is_installed(&pkg.name)?;
-                        results.push(pkg);
-                    }
+        let names: Vec<String> = packages.iter().map(|s| s.to_string()).collect();
+        let found: Vec<Package> = futures::stream::iter(names)
+            .map(|name| async move {
+                let url = format!("https://pypi.org/pypi/{name}/json");
+                let resp = self.client.get(&url).send().await.ok()?;
+                if !resp.status().is_success() {
+                    return None;
                 }
-            }
-        }
+                resp.json::<PyPISearchResult>().await.ok().map(|r| pypi_package(r.info))
+            })
+            .buffered(8)
+            .filter_map(|p| async move { p })
+            .collect()
+            .await;
 
-        Ok(results)
+        if found.is_empty() {
+            return Ok(found);
+        }
+        let installed = self.installed_names();
+        Ok(found
+            .into_iter()
+            .map(|mut p| {
+                p.installed = installed.contains(&normalize(&p.name));
+                p
+            })
+            .collect())
     }
 
     async fn install(&self, packages: &[Package]) -> Result<Vec<InstallResult>> {
-        let mut results = vec![];
-        let pkg_names: Vec<&str> = packages.iter().map(|p| p.name.as_str()).collect();
-
-        if pkg_names.is_empty() {
-            return Ok(results);
-        }
-
-        // Check if we're in a project directory (has requirements.txt or pyproject.toml)
-        let is_project = std::path::Path::new("requirements.txt").exists() 
-            || std::path::Path::new("pyproject.toml").exists();
-        
-        let pip_cmd = Self::get_pip_cmd();
-        
-        let status = if is_project {
-            println!("--> Installing packages locally (project dependencies)...");
-            // Install to current directory or virtual environment
-            Command::new(pip_cmd)
-                .args(["install"])
-                .args(&pkg_names)
-                .stdin(Stdio::inherit())
-                .stdout(Stdio::inherit())
-                .stderr(Stdio::inherit())
-                .status()
-                .context("Failed to run pip install")?
-        } else {
-            println!("--> Installing packages locally (user directory)...");
-            // Install to user directory (not system-wide)
-            Command::new(pip_cmd)
-                .args(["install", "--user"])
-                .args(&pkg_names)
-                .stdin(Stdio::inherit())
-                .stdout(Stdio::inherit())
-                .stderr(Stdio::inherit())
-                .status()
-                .context("Failed to run pip install")?
-        };
-
-        let success = status.success();
-        for pkg in packages {
-            results.push(InstallResult {
-                package: pkg.name.clone(),
-                success,
-                message: if success {
-                    None
-                } else {
-                    Some("pip install failed".to_string())
-                },
-            });
-        }
-
-        Ok(results)
-    }
-
-    fn is_installed(&self, package: &str) -> Result<bool> {
-        let pip_cmd = Self::get_pip_cmd();
-        let output = Command::new(pip_cmd)
-            .args(["show", package])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()?;
-
-        Ok(output.success())
-    }
-
-    fn list_installed(&self) -> Result<Vec<(String, String)>> {
-        let pip_cmd = Self::get_pip_cmd();
-        let output = Command::new(pip_cmd)
-            .args(["list", "--format=columns"])
-            .output()?;
-
-        if !output.status.success() {
-            return Ok(vec![]);
-        }
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        Ok(self.parse_pip_list(&stdout))
-    }
-
-    async fn check_updates(&self) -> Result<Vec<Package>> {
-        let pip_cmd = Self::get_pip_cmd();
-        let output = Command::new(pip_cmd)
-            .args(["list", "--outdated", "--format=json"])
-            .output()
-            .context("Failed to check for updates")?;
-
-        if !output.status.success() {
-            anyhow::bail!(
-                "pip list --outdated failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
-        }
-
-        parse_outdated_json(&String::from_utf8_lossy(&output.stdout))
-    }
-
-    async fn update(&self, packages: &[Package]) -> Result<Vec<InstallResult>> {
-        let pip_cmd = Self::get_pip_cmd();
-
-        let names: Vec<String> = if packages.is_empty() {
-            println!("--> Updating all pip packages...");
-            self.check_updates()
-                .await?
-                .into_iter()
-                .map(|p| p.name)
-                .collect()
-        } else {
-            packages.iter().map(|p| p.name.clone()).collect()
-        };
-
+        let names: Vec<&str> = packages.iter().map(|p| p.name.as_str()).collect();
         if names.is_empty() {
             return Ok(vec![]);
         }
+        let pip = Self::get_pip_cmd();
 
-        let mut args = vec!["install", "--user", "--upgrade"];
-        args.extend(names.iter().map(String::as_str));
+        match Self::mode() {
+            PyMode::Venv => {
+                println!("--> Installing into the active virtualenv...");
+                let mut args = vec!["install"];
+                args.extend(names.iter().copied());
+                let status = util::run_inherit(pip, &args)?;
+                Ok(util::batch_results(&names, &status, "pip install"))
+            }
+            PyMode::User => {
+                println!("--> Installing for your user (pip --user)...");
+                let mut args = vec!["install", "--user"];
+                args.extend(names.iter().copied());
+                let status = util::run_inherit(pip, &args)?;
+                Ok(util::batch_results(&names, &status, "pip install"))
+            }
+            PyMode::Managed => {
+                println!(
+                    "{} this Python is managed by your OS (PEP 668): installing apps with pipx",
+                    "·".bright_black()
+                );
+                ensure_tool(BootstrapTarget::Pipx)?;
+                let mut results = Vec::new();
+                for name in names {
+                    let status = util::run_inherit("pipx", &["install", name])?;
+                    results.push(InstallResult {
+                        package: name.to_string(),
+                        success: status.success(),
+                        message: (!status.success()).then(|| {
+                            format!(
+                                "pipx install failed. If {name} is a library (no command), install it in a \
+                                 virtualenv: python3 -m venv .venv && . .venv/bin/activate && zap pip install {name}"
+                            )
+                        }),
+                    });
+                }
+                warn_if_bin_not_on_path();
+                Ok(results)
+            }
+        }
+    }
 
-        let status = util::run_inherit(pip_cmd, &args).context("Failed to run pip upgrade")?;
-        Ok(util::batch_results(&names, &status, "pip upgrade"))
+    fn is_installed(&self, package: &str) -> Result<bool> {
+        Ok(self.installed_names().contains(&normalize(package)))
+    }
+
+    /// Venv: the env's packages. OS-managed: your pipx apps plus anything in
+    /// your user site — not the OS's own Python libraries. Otherwise: all.
+    fn list_installed(&self) -> Result<Vec<(String, String)>> {
+        Ok(match Self::mode() {
+            PyMode::Venv | PyMode::User => Self::pip_list(&[]),
+            PyMode::Managed => {
+                let mut all = Self::pipx_list();
+                all.extend(Self::pip_list(&["--user"]));
+                all
+            }
+        })
+    }
+
+    async fn check_updates(&self) -> Result<Vec<Package>> {
+        match Self::mode() {
+            PyMode::Venv | PyMode::User => Self::pip_outdated(&[]),
+            PyMode::Managed => {
+                // `pip list --outdated` here would list the OS's own Python
+                // libraries (python3-* packages); upgrading those with pip
+                // shadows and can break them. Only report what's ours.
+                let user = Self::pip_outdated(&["--user"]).unwrap_or_default();
+                let mut all = self.pipx_outdated().await;
+                all.extend(user);
+                Ok(all)
+            }
+        }
+    }
+
+    async fn update(&self, packages: &[Package]) -> Result<Vec<InstallResult>> {
+        let mode = Self::mode();
+        let targets: Vec<Package> = if packages.is_empty() {
+            self.check_updates().await?
+        } else {
+            packages.to_vec()
+        };
+        if targets.is_empty() {
+            return Ok(vec![]);
+        }
+
+        let (pipx, pip): (Vec<&Package>, Vec<&Package>) = targets
+            .iter()
+            .partition(|p| p.extra.origin.as_deref() == Some("pipx"));
+        let mut results = Vec::new();
+
+        for p in pipx {
+            let status = util::run_inherit("pipx", &["upgrade", &p.name])?;
+            results.extend(util::batch_results(&[&p.name], &status, "pipx upgrade"));
+        }
+
+        if !pip.is_empty() {
+            let names: Vec<&str> = pip.iter().map(|p| p.name.as_str()).collect();
+            let mut args = vec!["install", "--upgrade"];
+            match mode {
+                PyMode::Venv => {}
+                PyMode::User => args.push("--user"),
+                // These already live in your user site (we only list --user
+                // ones here); pip needs the override to touch them at all.
+                PyMode::Managed => args.extend(["--user", "--break-system-packages"]),
+            }
+            args.extend(names.iter().copied());
+            let status = util::run_inherit(Self::get_pip_cmd(), &args)
+                .context("Failed to run pip upgrade")?;
+            results.extend(util::batch_results(&names, &status, "pip upgrade"));
+        }
+        Ok(results)
     }
 
     async fn remove(&self, packages: &[String]) -> Result<Vec<InstallResult>> {
         if packages.is_empty() {
             return Ok(vec![]);
         }
+        let mode = Self::mode();
+        let pipx_apps: HashSet<String> = if mode == PyMode::Managed {
+            Self::pipx_list().into_iter().map(|(n, _)| normalize(&n)).collect()
+        } else {
+            HashSet::new()
+        };
 
-        let mut args = vec!["uninstall", "-y"];
-        args.extend(packages.iter().map(String::as_str));
+        let mut results = Vec::new();
+        let mut via_pip = Vec::new();
+        for name in packages {
+            if pipx_apps.contains(&normalize(name)) {
+                let status = util::run_inherit("pipx", &["uninstall", name])?;
+                results.extend(util::batch_results(&[name], &status, "pipx uninstall"));
+            } else {
+                via_pip.push(name.as_str());
+            }
+        }
 
-        let status = util::run_inherit(Self::get_pip_cmd(), &args)
-            .context("Failed to run pip uninstall")?;
-        Ok(util::batch_results(packages, &status, "pip uninstall"))
+        if !via_pip.is_empty() {
+            let mut args = vec!["uninstall", "-y"];
+            if mode == PyMode::Managed {
+                args.push("--break-system-packages");
+            }
+            args.extend(via_pip.iter().copied());
+            let status = util::run_inherit(Self::get_pip_cmd(), &args)
+                .context("Failed to run pip uninstall")?;
+            results.extend(util::batch_results(&via_pip, &status, "pip uninstall"));
+        }
+        Ok(results)
     }
+}
+
+fn pypi_package(info: PyPIInfo) -> Package {
+    Package {
+        name: info.name,
+        version: info.version,
+        description: info.summary,
+        popularity: 0.0,
+        installed: false,
+        maintainer: info.author,
+        url: info.home_page.or(info.project_url),
+        extra: PackageExtra {
+            license: info.license.map(|l| vec![l]).unwrap_or_default(),
+            ..Default::default()
+        },
+    }
+}
+
+/// PEP 503 name normalisation: `Foo_Bar.baz` → `foo-bar-baz`.
+fn normalize(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut dash = false;
+    for c in name.chars() {
+        if matches!(c, '-' | '_' | '.') {
+            if !dash {
+                out.push('-');
+            }
+            dash = true;
+        } else {
+            out.push(c.to_ascii_lowercase());
+            dash = false;
+        }
+    }
+    out
+}
+
+fn warn_if_bin_not_on_path() {
+    let Some(home) = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf()) else {
+        return;
+    };
+    let bin = std::env::var_os("PIPX_BIN_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| home.join(".local").join("bin"));
+    let on_path = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).any(|d| d == bin))
+        .unwrap_or(false);
+    if !on_path {
+        println!(
+            "{} {} is not on your PATH; run {} once to add it",
+            "!".yellow(),
+            bin.display(),
+            "pipx ensurepath".cyan()
+        );
+    }
+}
+
+/// `pipx list --json` → (app, version).
+fn parse_pipx_list(stdout: &str) -> Vec<(String, String)> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(stdout) else { return vec![] };
+    let Some(venvs) = v.get("venvs").and_then(|v| v.as_object()) else { return vec![] };
+    venvs
+        .iter()
+        .filter_map(|(name, venv)| {
+            let main = venv.get("metadata")?.get("main_package")?;
+            let pkg = main.get("package").and_then(|p| p.as_str()).unwrap_or(name);
+            let ver = main.get("package_version")?.as_str()?;
+            Some((pkg.to_string(), ver.to_string()))
+        })
+        .collect()
 }
 
 /// Parse `pip list --outdated --format=json`:
@@ -323,13 +504,14 @@ fn parse_outdated_json(stdout: &str) -> Result<Vec<Package>> {
             let mut pkg = Package::new(row.name, row.latest_version);
             pkg.installed = true;
             pkg.extra.current_version = Some(row.version);
+            pkg.extra.origin = Some("pip".into());
             pkg
         })
         .collect())
 }
 
 fn detect_python_command() -> Option<&'static str> {
-    ["python3", "python", "py"].into_iter().find(|&cmd| command_exists(cmd)).map(|v| v as _)
+    ["python3", "python", "py"].into_iter().find(|&cmd| command_exists(cmd))
 }
 
 fn install_pip_with_python() -> Result<()> {
@@ -375,5 +557,26 @@ mod tests {
         assert!(pkgs.iter().all(|p| p.installed));
         assert!(parse_outdated_json("[]").unwrap().is_empty());
         assert!(parse_outdated_json("").unwrap().is_empty());
+    }
+
+    #[test]
+    fn parses_pipx_list_json() {
+        let out = r#"{"pipx_spec_version": "0.1", "venvs": {
+            "httpie": {"metadata": {"main_package": {"package": "httpie", "package_version": "3.2.4", "apps": ["http"]}}},
+            "black": {"metadata": {"main_package": {"package": "black", "package_version": "24.1.0"}}}
+        }}"#;
+        let mut apps = parse_pipx_list(out);
+        apps.sort();
+        assert_eq!(
+            apps,
+            vec![("black".into(), "24.1.0".into()), ("httpie".into(), "3.2.4".into())]
+        );
+        assert!(parse_pipx_list("not json").is_empty());
+    }
+
+    #[test]
+    fn normalizes_names() {
+        assert_eq!(normalize("Foo_Bar.baz"), "foo-bar-baz");
+        assert_eq!(normalize("a--b"), "a-b");
     }
 }

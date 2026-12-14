@@ -69,6 +69,10 @@ pub struct PackageExtra {
     /// (`version` then holds the new one).
     #[serde(default)]
     pub current_version: Option<String>,
+    /// Which tool owns this install when a backend fronts several
+    /// (pip: "pipx" vs "pip").
+    #[serde(default)]
+    pub origin: Option<String>,
     #[serde(default)]
     pub depends: Vec<String>,
     #[serde(default)]

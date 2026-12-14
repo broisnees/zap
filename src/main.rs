@@ -234,23 +234,65 @@ enum ZshCommands {
 /// Backend names accepted as a leading shorthand: `zap brew install wget`
 /// becomes `zap -b brew install wget`, so every backend gets the same CLI
 /// (`zap <backend>` alone opens interactive search on that backend).
+const BACKEND_WORDS: &[&str] = &[
+    "apt", "aur", "brew", "winget", "scoop", "choco", "dnf", "pacman", "pkg", "zypper",
+    "flatpak", "snap", "cargo", "go", "pip", "npm", "deno", "pub", "dockerhub", "docker",
+];
+
+/// Subcommand names (and aliases): never valid as an implicit package name.
+const COMMAND_WORDS: &[&str] = &[
+    "search", "s", "install", "i", "add", "remove", "rm", "uninstall", "delete", "info",
+    "interactive", "int", "update", "up", "upgrade", "outdated", "system", "managers", "pm",
+    "list", "ls", "self-update", "selfupdate", "completions", "dev-tools", "devtools", "run",
+];
+
 fn rewrite_backend_shorthand(mut args: Vec<String>) -> Vec<String> {
-    const BACKENDS: &[&str] = &[
-        "apt", "aur", "brew", "winget", "scoop", "choco", "dnf", "pacman", "pkg", "zypper",
-        "flatpak", "snap", "cargo", "go", "pip", "npm", "deno", "pub", "dockerhub", "docker",
-    ];
-    if let Some(first) = args.get(1) {
-        if BACKENDS.contains(&first.as_str()) {
-            let backend = if first == "docker" { "dockerhub" } else { first.as_str() };
-            args.splice(1..2, ["-b".to_string(), backend.to_string()]);
+    // Skip leading global flags so `zap -y pip install x` works like
+    // `zap pip install x`. An explicit -b/--backend wins: no rewriting.
+    let mut i = 1;
+    while let Some(arg) = args.get(i) {
+        let a = arg.as_str();
+        if a == "-b" || a == "--backend" || a.starts_with("--backend=") || (a.starts_with("-b") && a.len() > 2) {
+            return args;
+        }
+        if a == "--" || !a.starts_with('-') {
+            break;
+        }
+        i += 1;
+    }
+    if let Some(word) = args.get(i) {
+        if BACKEND_WORDS.contains(&word.as_str()) {
+            let backend = if word == "docker" { "dockerhub" } else { word.as_str() };
+            let backend = backend.to_string();
+            args.splice(i..i + 1, ["-b".to_string(), backend]);
         }
     }
     args
 }
 
+/// `zap foo bar` installs foo and bar. Refuse when a "package" is really a
+/// command or backend name — that's a typo'd command, not a package wish.
+fn check_implicit_packages(packages: &[String]) -> Result<()> {
+    if let Some(word) = packages
+        .iter()
+        .find(|p| COMMAND_WORDS.contains(&p.as_str()) || BACKEND_WORDS.contains(&p.as_str()))
+    {
+        anyhow::bail!(
+            "'{word}' looks like a command, not a package (got: zap {}).\n\
+             Commands go first, e.g. `zap install <pkg>` or `zap pip install <pkg>`; \
+             to really install a package named '{word}', use `zap install {word}`.",
+            packages.join(" ")
+        );
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse_from(rewrite_backend_shorthand(std::env::args().collect()));
+    if cli.command.is_none() {
+        check_implicit_packages(&cli.packages)?;
+    }
     backend::bootstrap::set_auto_approve(cli.yes);
     #[cfg(windows)]
     update::cleanup_leftovers();
@@ -1147,4 +1189,31 @@ async fn handle_zsh_command(cmd: ZshCommands, pm: &Arc<dyn PackageManager>) -> R
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rw(args: &[&str]) -> Vec<String> {
+        rewrite_backend_shorthand(args.iter().map(|s| s.to_string()).collect())
+    }
+
+    #[test]
+    fn backend_shorthand_skips_global_flags() {
+        assert_eq!(rw(&["zap", "pip", "install", "x"]), ["zap", "-b", "pip", "install", "x"]);
+        assert_eq!(rw(&["zap", "-y", "pip", "install", "x"]), ["zap", "-y", "-b", "pip", "install", "x"]);
+        assert_eq!(rw(&["zap", "--yes", "docker"]), ["zap", "--yes", "-b", "dockerhub"]);
+        // explicit backend: "pip" is then a package name, leave it alone
+        assert_eq!(rw(&["zap", "-b", "apt", "pip"]), ["zap", "-b", "apt", "pip"]);
+        assert_eq!(rw(&["zap", "ripgrep"]), ["zap", "ripgrep"]);
+    }
+
+    #[test]
+    fn command_words_are_not_implicit_packages() {
+        let p = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(check_implicit_packages(&p(&["ripgrep", "fd"])).is_ok());
+        assert!(check_implicit_packages(&p(&["pip", "install", "cowsay"])).is_err());
+        assert!(check_implicit_packages(&p(&["cowsay", "update"])).is_err());
+    }
 }
