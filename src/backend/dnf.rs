@@ -1,10 +1,17 @@
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use std::collections::{HashMap, HashSet};
 use std::process::{Command, Stdio};
 
 use super::sudo;
-use super::util::command_exists;
+use super::util::{self, command_exists};
 use super::{InstallResult, Package, PackageExtra, PackageManager};
+
+/// Let dnf fetch several packages at once (default is 3).
+const PARALLEL_DOWNLOADS: &str = "--setopt=max_parallel_downloads=10";
+
+/// Search results kept before the (batched) version/installed lookups.
+const SEARCH_LIMIT: usize = 30;
 
 /// DNF package manager backend for Fedora/RHEL
 pub struct DnfBackend;
@@ -98,25 +105,6 @@ impl DnfBackend {
         // Try to extract version if present in name (name-version format)
         // This is a simplification; real version parsing is more complex
         (name.to_string(), "".to_string())
-    }
-
-    fn get_package_version(&self, package: &str) -> Result<String> {
-        let output = Command::new("dnf")
-            .args(["info", package])
-            .output()
-            .context("Failed to run dnf info")?;
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-
-        for line in stdout.lines() {
-            if line.starts_with("Version") {
-                if let Some((_, version)) = line.split_once(':') {
-                    return Ok(version.trim().to_string());
-                }
-            }
-        }
-
-        Ok("".to_string())
     }
 
     fn parse_dnf_info(&self, output: &str) -> Option<Package> {
@@ -218,16 +206,24 @@ impl PackageManager for DnfBackend {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let mut packages = self.parse_dnf_search(&stdout);
 
-        // Get versions for packages
-        for pkg in &mut packages {
-            if let Ok(version) = self.get_package_version(&pkg.name) {
-                pkg.version = version;
-            }
-            pkg.installed = self.is_installed(&pkg.name).unwrap_or(false);
+        // Truncate before the lookups, then resolve versions and installed
+        // state for all survivors with one `dnf info` and one `rpm -q`
+        // (previously two processes per result, before truncating).
+        packages.truncate(SEARCH_LIMIT);
+        if packages.is_empty() {
+            return Ok(packages);
         }
 
-        // Limit results
-        packages.truncate(30);
+        let names: Vec<&str> = packages.iter().map(|p| p.name.as_str()).collect();
+        let versions = dnf_info_versions(&names);
+        let installed: HashSet<String> = rpm_installed_versions(&names).into_keys().collect();
+
+        for pkg in &mut packages {
+            if let Some(version) = versions.get(&pkg.name) {
+                pkg.version = version.clone();
+            }
+            pkg.installed = installed.contains(&pkg.name);
+        }
 
         Ok(packages)
     }
@@ -254,35 +250,19 @@ impl PackageManager for DnfBackend {
     }
 
     async fn install(&self, packages: &[Package]) -> Result<Vec<InstallResult>> {
-        let mut results = vec![];
-
         let pkg_names: Vec<&str> = packages.iter().map(|p| p.name.as_str()).collect();
 
         if pkg_names.is_empty() {
-            return Ok(results);
+            return Ok(vec![]);
         }
 
         println!("--> Installing packages with dnf...");
 
-        let mut args = vec!["dnf", "install", "-y"];
+        let mut args = vec!["dnf", "install", "-y", PARALLEL_DOWNLOADS];
         args.extend(pkg_names.iter().copied());
 
         let status = sudo::run_sudo(&args).context("Failed to run dnf install")?;
-
-        let success = status.success();
-        for pkg in packages {
-            results.push(InstallResult {
-                package: pkg.name.clone(),
-                success,
-                message: if success {
-                    None
-                } else {
-                    Some("dnf install failed".to_string())
-                },
-            });
-        }
-
-        Ok(results)
+        Ok(util::batch_results(&pkg_names, &status, "dnf install"))
     }
 
     fn is_installed(&self, package: &str) -> Result<bool> {
@@ -319,38 +299,263 @@ impl PackageManager for DnfBackend {
     }
 
     async fn check_updates(&self) -> Result<Vec<Package>> {
-        println!("--> Checking for updates...");
-
         let output = Command::new("dnf")
-            .args(["check-update"])
+            .args(["check-update", "-q"])
             .output()
             .context("Failed to check for updates")?;
 
-        // dnf check-update returns exit code 100 if updates are available
+        // 100 = updates available, 0 = none, anything else is an error.
+        match output.status.code() {
+            Some(0) | Some(100) => {}
+            _ => anyhow::bail!(
+                "dnf check-update failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+        }
+
         let stdout = String::from_utf8_lossy(&output.stdout);
-        let mut updates = vec![];
+        let mut updates = parse_check_update(&stdout);
 
-        for line in stdout.lines() {
-            // Skip empty lines and headers
-            if line.is_empty()
-                || line.starts_with("Last metadata")
-                || line.contains("packages can be upgraded")
-            {
-                continue;
-            }
-
-            let parts: Vec<_> = line.split_whitespace().collect();
-            if parts.len() >= 2 {
-                let name = parts[0].split('.').next().unwrap_or(parts[0]);
-                if let Ok(info_results) = self.info(&[name]).await {
-                    if let Some(pkg) = info_results.into_iter().next() {
-                        updates.push(pkg);
-                    }
-                }
+        // Installed versions for every candidate in a single rpm query.
+        if !updates.is_empty() {
+            let names: Vec<&str> = updates.iter().map(|p| p.name.as_str()).collect();
+            let current = rpm_installed_versions(&names);
+            for pkg in &mut updates {
+                pkg.extra.current_version = current.get(&pkg.name).cloned();
             }
         }
 
         Ok(updates)
     }
+
+    async fn update(&self, packages: &[Package]) -> Result<Vec<InstallResult>> {
+        let names: Vec<&str> = packages.iter().map(|p| p.name.as_str()).collect();
+
+        println!("--> Upgrading packages with dnf...");
+        let mut args = vec!["dnf", "upgrade", "-y", PARALLEL_DOWNLOADS];
+        args.extend(names.iter().copied());
+
+        let status = sudo::run_sudo(&args).context("Failed to run dnf upgrade")?;
+        let targets = if names.is_empty() { vec!["all"] } else { names };
+        Ok(util::batch_results(&targets, &status, "dnf upgrade"))
+    }
+
+    async fn remove(&self, packages: &[String]) -> Result<Vec<InstallResult>> {
+        if packages.is_empty() {
+            return Ok(vec![]);
+        }
+
+        let mut args = vec!["dnf", "remove", "-y"];
+        args.extend(packages.iter().map(String::as_str));
+
+        let status = sudo::run_sudo(&args).context("Failed to run dnf remove")?;
+        Ok(util::batch_results(packages, &status, "dnf remove"))
+    }
+
+    fn needs_root(&self) -> bool {
+        true
+    }
 }
 
+/// `Version` of each package in one `dnf info` call over many names.
+/// When a package is both installed and available the first block (the
+/// installed one) wins, matching the old per-package lookup.
+fn dnf_info_versions(names: &[&str]) -> HashMap<String, String> {
+    let output = Command::new("dnf").arg("info").arg("-q").args(names).output();
+    match output {
+        Ok(out) => parse_info_versions(&String::from_utf8_lossy(&out.stdout)),
+        Err(_) => HashMap::new(),
+    }
+}
+
+/// Map `Name` to the first `Version` that follows it, across many blocks.
+fn parse_info_versions(stdout: &str) -> HashMap<String, String> {
+    let mut versions = HashMap::new();
+    let mut current: Option<String> = None;
+    for line in stdout.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        match key.trim() {
+            "Name" => current = Some(value.trim().to_string()),
+            "Version" => {
+                if let Some(name) = current.take() {
+                    versions.entry(name).or_insert_with(|| value.trim().to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    versions
+}
+
+/// Installed `version-release` of each of `names` that is installed, in one
+/// `rpm -q` call (names that are not installed are simply absent).
+fn rpm_installed_versions(names: &[&str]) -> HashMap<String, String> {
+    let output = Command::new("rpm")
+        .args(["-q", "--qf", "%{NAME} %{VERSION}-%{RELEASE}\n"])
+        .args(names)
+        .stderr(Stdio::null())
+        .output();
+    match output {
+        Ok(out) => parse_rpm_versions(&String::from_utf8_lossy(&out.stdout)),
+        Err(_) => HashMap::new(),
+    }
+}
+
+/// Parse `NAME VERSION-RELEASE` lines. "package foo is not installed" lines
+/// have more than two words and are skipped. With several installed
+/// versions (kernels) the newest is kept.
+fn parse_rpm_versions(stdout: &str) -> HashMap<String, String> {
+    let mut versions: HashMap<String, String> = HashMap::new();
+    for line in stdout.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(name), Some(version), None) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        versions
+            .entry(name.to_string())
+            .and_modify(|v| {
+                if util::is_newer(version, v) {
+                    *v = version.to_string();
+                }
+            })
+            .or_insert_with(|| version.to_string());
+    }
+    versions
+}
+
+/// Parse `dnf check-update -q`: `name.arch  version  repo` rows, stopping at
+/// the "Obsoleting Packages" section. Long names wrap onto their own line,
+/// with version and repo on the next one.
+fn parse_check_update(stdout: &str) -> Vec<Package> {
+    let mut updates: Vec<Package> = Vec::new();
+    let mut seen = HashSet::new();
+    let mut pending: Option<&str> = None;
+
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.to_ascii_lowercase().starts_with("obsoleting packages") {
+            break;
+        }
+        let mut tokens: Vec<&str> = trimmed.split_whitespace().collect();
+        match tokens.len() {
+            1 if !line.starts_with(char::is_whitespace) => {
+                pending = Some(tokens[0]);
+                continue;
+            }
+            2 => {
+                if let Some(name) = pending.take() {
+                    tokens.insert(0, name);
+                }
+            }
+            _ => {}
+        }
+        pending = None;
+
+        let [full_name, version, _repo] = tokens[..] else {
+            continue;
+        };
+        let Some((name, arch)) = full_name.rsplit_once('.') else {
+            continue;
+        };
+        if name.is_empty()
+            || arch.is_empty()
+            || !version.starts_with(|c: char| c.is_ascii_digit())
+        {
+            continue;
+        }
+        // One row per arch (e.g. x86_64 + i686): `dnf upgrade name` covers both.
+        if !seen.insert(name.to_string()) {
+            continue;
+        }
+
+        let mut pkg = Package::new(name, version);
+        pkg.installed = true;
+        updates.push(pkg);
+    }
+
+    updates
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_check_update_with_obsoletes_and_wraps() {
+        let out = "\
+Last metadata expiration check: 0:12:01 ago on Mon 14 Dec 2026 09:00:00 AM UTC.
+
+bash.x86_64                          5.2.26-3.fc40                  updates
+kernel-core.x86_64                   6.11.4-201.fc40                updates
+python3.12.x86_64                    3.12.7-1.fc40                  updates
+glibc.i686                           2.39-22.fc40                   updates
+glibc.x86_64                         2.39-22.fc40                   updates
+texlive-collection-latexrecommended.noarch
+                                     11:svn65512-71.fc40            updates
+Obsoleting Packages
+grub2-tools.x86_64                   1:2.06-121.fc40                updates
+    grub2-tools.x86_64               1:2.06-116.fc40                @updates
+";
+        let pkgs = parse_check_update(out);
+        let got: Vec<(&str, &str)> = pkgs
+            .iter()
+            .map(|p| (p.name.as_str(), p.version.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("bash", "5.2.26-3.fc40"),
+                ("kernel-core", "6.11.4-201.fc40"),
+                ("python3.12", "3.12.7-1.fc40"),
+                ("glibc", "2.39-22.fc40"),
+                ("texlive-collection-latexrecommended", "11:svn65512-71.fc40"),
+            ]
+        );
+        assert!(pkgs.iter().all(|p| p.installed));
+    }
+
+    #[test]
+    fn parses_empty_check_update() {
+        assert!(parse_check_update("").is_empty());
+        assert!(parse_check_update("\nLast metadata expiration check: 0:00:01 ago.\n").is_empty());
+    }
+
+    #[test]
+    fn parses_rpm_versions_keeping_newest() {
+        let out = "\
+bash 5.2.26-1.fc40
+kernel-core 6.10.1-200.fc40
+kernel-core 6.11.2-200.fc40
+package nosuch is not installed
+";
+        let v = parse_rpm_versions(out);
+        assert_eq!(v.get("bash").map(String::as_str), Some("5.2.26-1.fc40"));
+        assert_eq!(v.get("kernel-core").map(String::as_str), Some("6.11.2-200.fc40"));
+        assert!(!v.contains_key("package"));
+        assert_eq!(v.len(), 2);
+    }
+
+    #[test]
+    fn parses_multi_block_info() {
+        let out = "\
+Installed Packages
+Name         : vim-enhanced
+Version      : 9.1.719
+Release      : 1.fc40
+Summary      : A version of the VIM editor
+
+Available Packages
+Name         : vim-enhanced
+Version      : 9.1.800
+Release      : 1.fc40
+
+Name         : neovim
+Version      : 0.10.2
+";
+        let v = parse_info_versions(out);
+        assert_eq!(v.get("vim-enhanced").map(String::as_str), Some("9.1.719"));
+        assert_eq!(v.get("neovim").map(String::as_str), Some("0.10.2"));
+    }
+}
