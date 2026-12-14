@@ -107,38 +107,43 @@ pub fn run_sudo(args: &[&str]) -> Result<ExitStatus> {
         return Ok(status);
     }
 
-    let password = get_password();
-
-    // If we have an empty password (passwordless sudo), run without -S
-    if password.map(|p| p.is_empty()).unwrap_or(false) {
-        let status = Command::new("sudo")
-            .args(args)
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .status()
-            .context("Failed to run sudo command")?;
-        return Ok(status);
-    }
-
-    // Run with password via stdin
-    let mut child = Command::new("sudo")
-        .arg("-S")
+    refresh_credentials()?;
+    // `-n`: credentials are cached by the refresh above, so sudo never reads
+    // stdin — the command gets the real terminal (the password is never fed
+    // into, say, apt's own "Do you want to continue? [Y/n]").
+    let status = Command::new("sudo")
+        .arg("-n")
         .args(args)
-        .stdin(Stdio::piped())
+        .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
-        .spawn()
-        .context("Failed to spawn sudo command")?;
-
-    if let (Some(mut stdin), Some(password)) = (child.stdin.take(), password) {
-        // Write password followed by newline
-        let _ = writeln!(stdin, "{}", password);
-        // Drop stdin to close it - this is important!
-    }
-
-    let status = child.wait().context("Failed to wait for sudo command")?;
+        .status()
+        .context("Failed to run sudo command")?;
     Ok(status)
+}
+
+#[cfg(unix)]
+/// Re-validate sudo's cached credentials (`sudo -S -v` with the password on a
+/// pipe that only sudo reads), so the next `sudo -n` runs without prompting
+/// even if the timestamp expired during a long operation.
+fn refresh_credentials() -> Result<()> {
+    let Some(password) = get_password().filter(|p| !p.is_empty()) else {
+        return Ok(()); // passwordless sudo
+    };
+    let mut child = Command::new("sudo")
+        .args(["-S", "-v", "-p", ""])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("Failed to spawn sudo")?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = writeln!(stdin, "{}", password);
+    }
+    if !child.wait().context("Failed to wait for sudo")?.success() {
+        anyhow::bail!("sudo rejected the cached password");
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -155,84 +160,14 @@ pub fn run_sudo_output(args: &[&str]) -> Result<Output> {
         return Ok(output);
     }
 
-    let password = get_password();
-
-    // If we have an empty password (passwordless sudo), run without -S
-    if password.map(|p| p.is_empty()).unwrap_or(false) {
-        let output = Command::new("sudo")
-            .args(args)
-            .output()
-            .context("Failed to run sudo command")?;
-        return Ok(output);
-    }
-
-    // Run with password via stdin
-    let mut child = Command::new("sudo")
-        .arg("-S")
+    refresh_credentials()?;
+    let output = Command::new("sudo")
+        .arg("-n")
         .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("Failed to spawn sudo command")?;
-
-    if let (Some(mut stdin), Some(password)) = (child.stdin.take(), password) {
-        let _ = writeln!(stdin, "{}", password);
-    }
-
-    let output = child
-        .wait_with_output()
-        .context("Failed to wait for sudo command")?;
+        .stdin(Stdio::null())
+        .output()
+        .context("Failed to run sudo command")?;
     Ok(output)
-}
-
-#[cfg(unix)]
-/// Run a command with sudo, piping from a specific directory (for makepkg, etc.)
-pub fn run_sudo_in_dir(args: &[&str], dir: &std::path::Path) -> Result<ExitStatus> {
-    ensure_password()?;
-
-    if !needs_sudo() {
-        let status = Command::new(args[0])
-            .args(&args[1..])
-            .current_dir(dir)
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .status()
-            .context("Failed to run command")?;
-        return Ok(status);
-    }
-
-    let password = get_password();
-
-    if password.map(|p| p.is_empty()).unwrap_or(false) {
-        let status = Command::new("sudo")
-            .args(args)
-            .current_dir(dir)
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .status()
-            .context("Failed to run sudo command")?;
-        return Ok(status);
-    }
-
-    let mut child = Command::new("sudo")
-        .arg("-S")
-        .args(args)
-        .current_dir(dir)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .context("Failed to spawn sudo command")?;
-
-    if let (Some(mut stdin), Some(password)) = (child.stdin.take(), password) {
-        let _ = writeln!(stdin, "{}", password);
-    }
-
-    let status = child.wait().context("Failed to wait for sudo command")?;
-    Ok(status)
 }
 
 #[cfg(not(unix))]
@@ -260,7 +195,3 @@ pub fn run_sudo_output(_args: &[&str]) -> Result<Output> {
     bail!("sudo is not supported on this platform");
 }
 
-#[cfg(not(unix))]
-pub fn run_sudo_in_dir(_args: &[&str], _dir: &std::path::Path) -> Result<ExitStatus> {
-    bail!("sudo is not supported on this platform");
-}

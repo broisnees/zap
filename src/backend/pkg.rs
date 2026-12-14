@@ -1,8 +1,10 @@
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use std::collections::HashSet;
 use std::process::{Command, Stdio};
 
 use super::sudo;
+use super::util::{self, command_exists};
 use super::{InstallResult, Package, PackageExtra, PackageManager};
 
 /// pkg package manager backend for FreeBSD
@@ -27,7 +29,7 @@ impl PkgBackend {
             // Format: "name-version    Description here"
             // or with -o: "origin: name-version Description"
             let parts: Vec<&str> = line.splitn(2, char::is_whitespace).collect();
-            if parts.len() >= 1 {
+            if !parts.is_empty() {
                 let name_version = parts[0].trim();
                 let description = parts.get(1).map(|s| s.trim().to_string());
 
@@ -41,7 +43,7 @@ impl PkgBackend {
                         version: version.to_string(),
                         description,
                         popularity: 0.0,
-                        installed: self.is_installed(name).unwrap_or(false),
+                        installed: false,
                         maintainer: None,
                         url: None,
                         extra: PackageExtra::default(),
@@ -62,64 +64,6 @@ impl PkgBackend {
         }
 
         packages
-    }
-
-    fn parse_pkg_info(&self, output: &str) -> Option<Package> {
-        let mut name = String::new();
-        let mut version = String::new();
-        let mut description = String::new();
-        let mut url = None;
-        let mut maintainer = None;
-        let mut license = vec![];
-
-        for line in output.lines() {
-            if let Some((key, value)) = line.split_once(':') {
-                let key = key.trim();
-                let value = value.trim();
-
-                match key {
-                    "Name" => name = value.to_string(),
-                    "Version" => version = value.to_string(),
-                    "Comment" => description = value.to_string(),
-                    "WWW" => {
-                        if !value.is_empty() {
-                            url = Some(value.to_string());
-                        }
-                    }
-                    "Maintainer" => {
-                        if !value.is_empty() {
-                            maintainer = Some(value.to_string());
-                        }
-                    }
-                    "Licenses" => {
-                        license = value.split(',').map(|s| s.trim().to_string()).collect();
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        if name.is_empty() {
-            return None;
-        }
-
-        Some(Package {
-            name,
-            version,
-            description: if description.is_empty() {
-                None
-            } else {
-                Some(description)
-            },
-            popularity: 0.0,
-            installed: false,
-            maintainer,
-            url,
-            extra: PackageExtra {
-                license,
-                ..Default::default()
-            },
-        })
     }
 }
 
@@ -146,6 +90,19 @@ impl PackageManager for PkgBackend {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let mut packages = self.parse_pkg_search(&stdout);
         packages.truncate(30);
+
+        // One `pkg query` for the installed set (was one `pkg info` per row).
+        if !packages.is_empty() {
+            let installed: HashSet<String> = self
+                .list_installed()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect();
+            for pkg in &mut packages {
+                pkg.installed = installed.contains(&pkg.name);
+            }
+        }
 
         Ok(packages)
     }
@@ -205,11 +162,10 @@ impl PackageManager for PkgBackend {
     }
 
     async fn install(&self, packages: &[Package]) -> Result<Vec<InstallResult>> {
-        let mut results = vec![];
         let pkg_names: Vec<&str> = packages.iter().map(|p| p.name.as_str()).collect();
 
         if pkg_names.is_empty() {
-            return Ok(results);
+            return Ok(vec![]);
         }
 
         println!("--> Installing packages with pkg...");
@@ -218,21 +174,7 @@ impl PackageManager for PkgBackend {
         args.extend(pkg_names.iter().copied());
 
         let status = sudo::run_sudo(&args).context("Failed to run pkg install")?;
-
-        let success = status.success();
-        for pkg in packages {
-            results.push(InstallResult {
-                package: pkg.name.clone(),
-                success,
-                message: if success {
-                    None
-                } else {
-                    Some("pkg install failed".to_string())
-                },
-            });
-        }
-
-        Ok(results)
+        Ok(util::batch_results(&pkg_names, &status, "pkg install"))
     }
 
     fn is_installed(&self, package: &str) -> Result<bool> {
@@ -270,37 +212,108 @@ impl PackageManager for PkgBackend {
         println!("--> Updating package database...");
         let _ = sudo::run_sudo_output(&["pkg", "update"]);
 
+        // The dry run exits 1 when it *would* upgrade something, so the exit
+        // code is not an error signal here.
         let output = Command::new("pkg")
             .args(["upgrade", "-n"])
             .output()
             .context("Failed to check for updates")?;
 
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let mut updates = vec![];
+        Ok(parse_upgrade_dry_run(&String::from_utf8_lossy(&output.stdout)))
+    }
 
-        // Parse upgrade output to find packages
-        for line in stdout.lines() {
-            // Look for lines like: "package: old_ver -> new_ver"
-            if line.contains("->") {
-                if let Some(name) = line.split(':').next() {
-                    let name = name.trim();
-                    if let Ok(info_results) = self.info(&[name]).await {
-                        if let Some(pkg) = info_results.into_iter().next() {
-                            updates.push(pkg);
-                        }
-                    }
-                }
-            }
+    async fn update(&self, packages: &[Package]) -> Result<Vec<InstallResult>> {
+        let names: Vec<&str> = packages.iter().map(|p| p.name.as_str()).collect();
+
+        println!("--> Upgrading packages with pkg...");
+        let mut args = vec!["pkg", "upgrade", "-y"];
+        args.extend(names.iter().copied());
+
+        let status = sudo::run_sudo(&args).context("Failed to run pkg upgrade")?;
+        let targets = if names.is_empty() { vec!["all"] } else { names };
+        Ok(util::batch_results(&targets, &status, "pkg upgrade"))
+    }
+
+    async fn remove(&self, packages: &[String]) -> Result<Vec<InstallResult>> {
+        if packages.is_empty() {
+            return Ok(vec![]);
         }
 
-        Ok(updates)
+        let mut args = vec!["pkg", "delete", "-y"];
+        args.extend(packages.iter().map(String::as_str));
+
+        let status = sudo::run_sudo(&args).context("Failed to run pkg delete")?;
+        Ok(util::batch_results(packages, &status, "pkg delete"))
+    }
+
+    fn needs_root(&self) -> bool {
+        true
     }
 }
 
-fn command_exists(cmd: &str) -> bool {
-    Command::new("which")
-        .arg(cmd)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+/// Parse the "to be UPGRADED" section of `pkg upgrade -n`:
+/// `\tcurl: 8.1.0 -> 8.2.0 [FreeBSD]`. New installs (`name: ver`, no arrow)
+/// and reinstalls are ignored.
+fn parse_upgrade_dry_run(stdout: &str) -> Vec<Package> {
+    stdout
+        .lines()
+        .filter_map(|line| {
+            let (name, rest) = line.trim().split_once(": ")?;
+            let (old, new) = rest.split_once(" -> ")?;
+            let new = new.split_whitespace().next()?;
+            if name.contains(char::is_whitespace) || old.trim().is_empty() {
+                return None;
+            }
+            let mut pkg = Package::new(name, new);
+            pkg.installed = true;
+            pkg.extra.current_version = Some(old.trim().to_string());
+            Some(pkg)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_upgrade_dry_run() {
+        let out = "\
+Updating FreeBSD repository catalogue...
+FreeBSD repository is up to date.
+All repositories are up to date.
+Checking for upgrades (3 candidates): 100%
+Processing candidates (3 candidates): 100%
+The following 4 package(s) will be affected (of 0 checked):
+
+New packages to be INSTALLED:
+\tlibpsl: 0.21.5_1 [FreeBSD]
+
+Installed packages to be UPGRADED:
+\tcurl: 8.1.0 -> 8.2.0 [FreeBSD]
+\tgit: 2.40.0 -> 2.41.0
+
+Installed packages to be REINSTALLED:
+\tpy311-pip-23.1.2 [FreeBSD] (options changed)
+
+Number of packages to be installed: 1
+Number of packages to be upgraded: 2
+";
+        let pkgs = parse_upgrade_dry_run(out);
+        let got: Vec<(&str, &str, Option<&str>)> = pkgs
+            .iter()
+            .map(|p| (p.name.as_str(), p.version.as_str(), p.extra.current_version.as_deref()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![("curl", "8.2.0", Some("8.1.0")), ("git", "2.41.0", Some("2.40.0"))]
+        );
+        assert!(pkgs.iter().all(|p| p.installed));
+    }
+
+    #[test]
+    fn parses_up_to_date() {
+        let out = "Updating FreeBSD repository catalogue...\nChecking for upgrades (0 candidates): 100%\nYour packages are up to date.\n";
+        assert!(parse_upgrade_dry_run(out).is_empty());
+    }
 }

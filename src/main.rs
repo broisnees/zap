@@ -1,11 +1,12 @@
 mod backend;
 mod devtools;
+mod download;
 mod search;
 mod ui;
 mod update;
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use colored::Colorize;
 use crossterm::{
     event::{Event, EventStream, KeyEventKind},
@@ -13,7 +14,7 @@ use crossterm::{
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use ratatui::{backend::CrosstermBackend, Terminal};
-use std::io::stdout;
+use std::io::{stdout, IsTerminal, Write};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -70,7 +71,17 @@ EXAMPLES:
   zap cargo search clap        Search crates.io
   zap install ripgrep          Install (auto-detects the right manager)
   zap brew install wget        Install via a specific manager
+  zap remove ripgrep           Uninstall
+  zap update                   Upgrade everything from the system manager
+  zap update --all             Upgrade every manager (apt, snap, npm, pip, …)
+  zap outdated                 Only list what would be upgraded
+  zap self-update              Replace zap with the latest release
   zap managers                 List package managers available here
+
+ENVIRONMENT:
+  ZAP_PARALLEL_DOWNLOADS=N     Simultaneous downloads (default 8, 1 = off)
+  ZAP_DISABLE_UPDATE_CHECK=1   Never check GitHub for a newer zap
+  GITHUB_TOKEN                 Used for release checks if set (avoids rate limits)
 
 BACKENDS:
   system:    apt aur brew dnf pacman pkg zypper winget scoop choco
@@ -111,9 +122,17 @@ enum Commands {
     },
 
     /// Install packages
-    #[command(alias = "i")]
+    #[command(visible_alias = "i", alias = "add")]
     Install {
         /// Package names to install
+        #[arg(required = true)]
+        packages: Vec<String>,
+    },
+
+    /// Uninstall packages
+    #[command(visible_alias = "rm", aliases = ["uninstall", "delete"])]
+    Remove {
+        /// Package names to remove
         #[arg(required = true)]
         packages: Vec<String>,
     },
@@ -128,8 +147,25 @@ enum Commands {
     #[command(alias = "int")]
     Interactive,
 
-    /// Update installed packages
-    Update,
+    /// Upgrade installed packages (all of them, or just the ones named)
+    #[command(visible_alias = "up", alias = "upgrade")]
+    Update {
+        /// Only upgrade these packages
+        packages: Vec<String>,
+        /// Only list available updates, change nothing
+        #[arg(short, long)]
+        check: bool,
+        /// Every package manager on this machine, checked in parallel
+        #[arg(short, long)]
+        all: bool,
+    },
+
+    /// List packages with available updates (same as `update --check`)
+    Outdated {
+        /// Every package manager on this machine, checked in parallel
+        #[arg(short, long)]
+        all: bool,
+    },
 
     /// Show detected system info and available package managers
     System,
@@ -142,9 +178,21 @@ enum Commands {
     #[command(alias = "ls")]
     List,
 
-    /// Check for zap CLI updates
-    #[command(alias = "selfupdate")]
-    SelfUpdate,
+    /// Update zap itself to the latest release
+    #[command(aliases = ["selfupdate", "self-upgrade"])]
+    SelfUpdate {
+        /// Only check whether a newer zap exists
+        #[arg(short, long)]
+        check: bool,
+        /// Reinstall even if already up to date
+        #[arg(short, long)]
+        force: bool,
+    },
+
+    /// Print shell completions (e.g. `zap completions zsh > ~/.zfunc/_zap`)
+    Completions {
+        shell: clap_complete::Shell,
+    },
 
     /// Show curated developer tools suggestions
     DevTools,
@@ -186,32 +234,81 @@ enum ZshCommands {
 /// Backend names accepted as a leading shorthand: `zap brew install wget`
 /// becomes `zap -b brew install wget`, so every backend gets the same CLI
 /// (`zap <backend>` alone opens interactive search on that backend).
+const BACKEND_WORDS: &[&str] = &[
+    "apt", "aur", "brew", "winget", "scoop", "choco", "dnf", "pacman", "pkg", "zypper",
+    "flatpak", "snap", "cargo", "go", "pip", "npm", "deno", "pub", "dockerhub", "docker",
+];
+
+/// Subcommand names (and aliases): never valid as an implicit package name.
+const COMMAND_WORDS: &[&str] = &[
+    "search", "s", "install", "i", "add", "remove", "rm", "uninstall", "delete", "info",
+    "interactive", "int", "update", "up", "upgrade", "outdated", "system", "managers", "pm",
+    "list", "ls", "self-update", "selfupdate", "completions", "dev-tools", "devtools", "run",
+];
+
 fn rewrite_backend_shorthand(mut args: Vec<String>) -> Vec<String> {
-    const BACKENDS: &[&str] = &[
-        "apt", "aur", "brew", "winget", "scoop", "choco", "dnf", "pacman", "pkg", "zypper",
-        "flatpak", "snap", "cargo", "go", "pip", "npm", "deno", "pub", "dockerhub", "docker",
-    ];
-    if let Some(first) = args.get(1) {
-        if BACKENDS.contains(&first.as_str()) {
-            let backend = if first == "docker" { "dockerhub" } else { first.as_str() };
-            args.splice(1..2, ["-b".to_string(), backend.to_string()]);
+    // Skip leading global flags so `zap -y pip install x` works like
+    // `zap pip install x`. An explicit -b/--backend wins: no rewriting.
+    let mut i = 1;
+    while let Some(arg) = args.get(i) {
+        let a = arg.as_str();
+        if a == "-b" || a == "--backend" || a.starts_with("--backend=") || (a.starts_with("-b") && a.len() > 2) {
+            return args;
+        }
+        if a == "--" || !a.starts_with('-') {
+            break;
+        }
+        i += 1;
+    }
+    if let Some(word) = args.get(i) {
+        if BACKEND_WORDS.contains(&word.as_str()) {
+            let backend = if word == "docker" { "dockerhub" } else { word.as_str() };
+            let backend = backend.to_string();
+            args.splice(i..i + 1, ["-b".to_string(), backend]);
         }
     }
     args
 }
 
+/// `zap foo bar` installs foo and bar. Refuse when a "package" is really a
+/// command or backend name — that's a typo'd command, not a package wish.
+fn check_implicit_packages(packages: &[String]) -> Result<()> {
+    if let Some(word) = packages
+        .iter()
+        .find(|p| COMMAND_WORDS.contains(&p.as_str()) || BACKEND_WORDS.contains(&p.as_str()))
+    {
+        anyhow::bail!(
+            "'{word}' looks like a command, not a package (got: zap {}).\n\
+             Commands go first, e.g. `zap install <pkg>` or `zap pip install <pkg>`; \
+             to really install a package named '{word}', use `zap install {word}`.",
+            packages.join(" ")
+        );
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse_from(rewrite_backend_shorthand(std::env::args().collect()));
+    if cli.command.is_none() {
+        check_implicit_packages(&cli.packages)?;
+    }
     backend::bootstrap::set_auto_approve(cli.yes);
+    #[cfg(windows)]
+    update::cleanup_leftovers();
 
     // Detect the system and create appropriate backend (only if needed)
     let system = detect_system();
 
+    let auto = matches!(cli.backend, BackendChoice::Auto);
     // Multi-backend auto-detection handles direct installs without a fixed backend.
-    let using_multi_backend = matches!(cli.backend, BackendChoice::Auto)
+    let using_multi_backend = (auto
         && (matches!(cli.command.as_ref(), Some(Commands::Install { .. }))
-            || (cli.command.is_none() && !cli.packages.is_empty()));
+            || (cli.command.is_none() && !cli.packages.is_empty())))
+        || matches!(
+            cli.command.as_ref(),
+            Some(Commands::Update { all: true, .. }) | Some(Commands::Outdated { all: true })
+        );
 
     // Some commands don't need a backend at all; don't fail constructing one
     // (e.g. `zap managers` must work even if the auto backend is unavailable).
@@ -220,7 +317,8 @@ async fn main() -> Result<()> {
             cli.command.as_ref(),
             Some(Commands::Zsh(_))
                 | Some(Commands::Managers)
-                | Some(Commands::SelfUpdate)
+                | Some(Commands::SelfUpdate { .. })
+                | Some(Commands::Completions { .. })
                 | Some(Commands::DevTools)
                 | Some(Commands::Run { .. })
         );
@@ -231,42 +329,40 @@ async fn main() -> Result<()> {
         None
     };
 
-    // Determine if we'll need sudo for this operation
-    // Install, Update, Interactive mode, and direct package installation require sudo
-    let needs_sudo_for_operation = matches!(
-        cli.command.as_ref(),
-        Some(Commands::Install { .. })
-            | Some(Commands::Update)
-            | Some(Commands::Interactive)
-            | Some(Commands::Search { interactive: true, .. })
-    ) || !cli.packages.is_empty();
-    
-    // Request sudo password early if needed (before any operations that require it)
-    // This ensures password is asked once at the start and reused throughout the session
-    if needs_sudo_for_operation && sudo::needs_sudo() {
+    // Ask for the sudo password once, up front, for operations that will need
+    // it — never mid-progress-bar. User-level managers (npm, cargo, pip…) and
+    // read-only commands never prompt.
+    let modifies = !cli.packages.is_empty()
+        || matches!(
+            cli.command.as_ref(),
+            Some(Commands::Install { .. })
+                | Some(Commands::Remove { .. })
+                | Some(Commands::Update { .. })
+                | Some(Commands::Outdated { .. })
+                | Some(Commands::Interactive)
+                | Some(Commands::Search { interactive: true, .. })
+        )
+        || (cli.command.is_none() && cli.packages.is_empty());
+    if modifies && pm.as_ref().is_some_and(|pm| pm.needs_root()) && sudo::needs_sudo() {
         sudo::ensure_password()?;
     }
 
     // Are we about to hand the terminal to the full-screen TUI? If so, print no
-    // preamble and skip the network update-check — both would either be wiped by
-    // the alternate screen or (worse) delay it while stray keystrokes leak to the
-    // shell, which looks like "nothing happens".
+    // preamble and don't race the alternate screen with network output.
     let entering_tui = cli.packages.is_empty()
         && matches!(
             cli.command.as_ref(),
             None | Some(Commands::Interactive) | Some(Commands::Search { interactive: true, .. })
         );
 
-    // Check for a newer zap at most once a day, never before the TUI, and never
-    // in the way of the actual command.
-    let self_update_requested = matches!(cli.command.as_ref(), Some(Commands::SelfUpdate));
-    if std::env::var("ZAP_DISABLE_UPDATE_CHECK").is_err()
-        && !self_update_requested
-        && !entering_tui
-        && update_check_is_due()
-    {
-        let _ = maybe_notify_update().await;
-    }
+    // Look for a newer zap at most once a day, in the background: the command
+    // never waits on GitHub, and the notice prints after it finishes.
+    let quiet = entering_tui
+        || matches!(
+            cli.command.as_ref(),
+            Some(Commands::SelfUpdate { .. }) | Some(Commands::Completions { .. })
+        );
+    let update_check = if quiet { None } else { update::spawn_background_check() };
 
     match cli.command {
         Some(Commands::Search {
@@ -295,6 +391,10 @@ async fn main() -> Result<()> {
             }
         }
 
+        Some(Commands::Remove { packages }) => {
+            remove_packages(&pm.expect("backend"), packages, cli.yes).await?;
+        }
+
         Some(Commands::Info { package }) => {
             show_package_info(&pm.expect("backend"), &package).await?;
         }
@@ -303,8 +403,20 @@ async fn main() -> Result<()> {
             interactive_mode(&pm.expect("backend")).await?;
         }
 
-        Some(Commands::Update) => {
-            update_packages(&pm.expect("backend")).await?;
+        Some(Commands::Update { packages, check, all }) => {
+            if all {
+                update_all(check, cli.yes).await?;
+            } else {
+                update_packages(&pm.expect("backend"), packages, check, cli.yes).await?;
+            }
+        }
+
+        Some(Commands::Outdated { all }) => {
+            if all {
+                update_all(true, cli.yes).await?;
+            } else {
+                update_packages(&pm.expect("backend"), Vec::new(), true, cli.yes).await?;
+            }
         }
 
         Some(Commands::System) => {
@@ -319,8 +431,16 @@ async fn main() -> Result<()> {
             list_installed_packages(&pm.expect("backend"))?;
         }
 
-        Some(Commands::SelfUpdate) => {
-            run_self_update().await?;
+        Some(Commands::SelfUpdate { check, force }) => {
+            update::run_self_update(update::SelfUpdateOptions {
+                check_only: check,
+                force,
+            })
+            .await?;
+        }
+
+        Some(Commands::Completions { shell }) => {
+            clap_complete::generate(shell, &mut Cli::command(), "zap", &mut stdout());
         }
 
         Some(Commands::DevTools) => {
@@ -355,26 +475,185 @@ async fn main() -> Result<()> {
         }
     }
 
+    update::finish_background_check(update_check).await;
     Ok(())
 }
 
-/// True at most once per 24h — tracked by the mtime of a stamp file, so a slow
-/// GitHub round-trip doesn't tax every single invocation.
-fn update_check_is_due() -> bool {
-    let Ok(home) = std::env::var("HOME") else { return false };
-    let stamp = std::path::Path::new(&home).join(".cache/zap/update-check");
-    let fresh = std::fs::metadata(&stamp)
-        .and_then(|m| m.modified())
-        .map(|t| t.elapsed().map_or(true, |age| age < Duration::from_secs(24 * 60 * 60)))
-        .unwrap_or(false);
-    if fresh {
+/// Ask a yes/no question (default yes). `-y` answers for the user; without a
+/// terminal to ask on, the answer is no.
+fn confirm(question: &str, yes: bool) -> bool {
+    if yes {
+        return true;
+    }
+    if !std::io::stdin().is_terminal() {
+        println!("{} {question} — re-run with -y to confirm non-interactively", "!".yellow());
         return false;
     }
-    if let Some(dir) = stamp.parent() {
-        let _ = std::fs::create_dir_all(dir);
+    print!("{} {question} {} ", "?".cyan().bold(), "[Y/n]".bright_black());
+    let _ = stdout().flush();
+    let mut answer = String::new();
+    if std::io::stdin().read_line(&mut answer).is_err() {
+        return false;
     }
-    let _ = std::fs::write(&stamp, b"");
-    true
+    matches!(answer.trim().to_ascii_lowercase().as_str(), "" | "y" | "yes")
+}
+
+/// `name  current → new`, aligned.
+fn print_updates(updates: &[Package]) {
+    let width = updates.iter().map(|p| p.name.len()).max().unwrap_or(0).min(40);
+    for pkg in updates {
+        let from = pkg.extra.current_version.as_deref().unwrap_or("installed");
+        let to = if pkg.version.is_empty() { "latest" } else { pkg.version.as_str() };
+        println!(
+            "  {:<width$}  {} {} {}",
+            pkg.name.cyan(),
+            from.bright_black(),
+            "→".bright_black(),
+            to.green(),
+            width = width
+        );
+    }
+}
+
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+async fn update_packages(
+    pm: &Arc<dyn PackageManager>,
+    only: Vec<String>,
+    check_only: bool,
+    yes: bool,
+) -> Result<()> {
+    println!("{} checking {} for updates…", "→".magenta().bold(), pm.name());
+    let mut updates = pm.check_updates().await?;
+
+    if !only.is_empty() {
+        for name in &only {
+            if !updates.iter().any(|p| p.name.eq_ignore_ascii_case(name)) {
+                println!("  {} {name} is already up to date (or not installed)", "·".bright_black());
+            }
+        }
+        updates.retain(|p| only.iter().any(|n| n.eq_ignore_ascii_case(&p.name)));
+    }
+
+    if updates.is_empty() {
+        println!("{} everything is up to date", "✓".green().bold());
+        return Ok(());
+    }
+
+    println!();
+    print_updates(&updates);
+    println!();
+    let what = plural(updates.len(), "update", "updates");
+    if check_only {
+        println!("{} available · run {} to install", what.bold(), "zap update".cyan());
+        return Ok(());
+    }
+    if !confirm(&format!("Install {what}?"), yes) {
+        println!("{} nothing changed", "·".bright_black());
+        return Ok(());
+    }
+
+    // Upgrading everything: let the manager do its own full upgrade (apt
+    // `upgrade`, pacman `-Syu`, …) rather than a hand-picked list.
+    let targets: &[Package] = if only.is_empty() { &[] } else { &updates };
+    let results = pm.update(targets).await?;
+    print_result_summary(&results, "upgraded");
+    Ok(())
+}
+
+/// `zap update --all`: check every manager concurrently, show one combined
+/// list, confirm once, then upgrade manager by manager (system first).
+async fn update_all(check_only: bool, yes: bool) -> Result<()> {
+    let multi = MultiBackend::new()?;
+    if multi.any_needs_root() && sudo::needs_sudo() {
+        sudo::ensure_password()?;
+    }
+
+    let mut checked = multi.check_all().await;
+    // System managers first: they may update runtimes the others depend on.
+    checked.sort_by_key(|(id, _, _)| {
+        let pm = multi.get_backend(id);
+        (!pm.is_some_and(|p| p.needs_root()), id.clone())
+    });
+
+    let mut todo: Vec<(String, Vec<Package>)> = Vec::new();
+    let mut total = 0;
+    for (id, name, res) in checked {
+        match res {
+            Ok(list) if list.is_empty() => {
+                println!("{} {}", "✓".green(), name.bright_black());
+            }
+            Ok(list) => {
+                println!("{} {} {}", "↑".yellow().bold(), name.bold(), format!("({})", list.len()).bright_black());
+                print_updates(&list);
+                total += list.len();
+                todo.push((id, list));
+            }
+            Err(e) => {
+                let first = e.lines().next().unwrap_or("").to_string();
+                println!("{} {} {}", "!".red(), name, first.bright_black());
+            }
+        }
+    }
+
+    println!();
+    if total == 0 {
+        println!("{} everything is up to date", "✓".green().bold());
+        return Ok(());
+    }
+    let what = plural(total, "update", "updates");
+    if check_only {
+        println!("{} available · run {} to install", what.bold(), "zap update --all".cyan());
+        return Ok(());
+    }
+    if !confirm(&format!("Install {what} from {}?", plural(todo.len(), "manager", "managers")), yes) {
+        println!("{} nothing changed", "·".bright_black());
+        return Ok(());
+    }
+
+    let mut results = Vec::new();
+    for (id, _) in todo {
+        let Some(pm) = multi.get_backend(&id) else { continue };
+        println!();
+        println!("{} {}", "━━".magenta(), pm.name().bold());
+        match pm.update(&[]).await {
+            Ok(mut r) => results.append(&mut r),
+            Err(e) => results.push(backend::InstallResult {
+                package: id.clone(),
+                success: false,
+                message: Some(format!("{e:#}")),
+            }),
+        }
+    }
+    print_result_summary(&results, "upgraded");
+    Ok(())
+}
+
+async fn remove_packages(pm: &Arc<dyn PackageManager>, names: Vec<String>, yes: bool) -> Result<()> {
+    let installed: Vec<String> = names
+        .iter()
+        .filter(|n| match pm.is_installed(n) {
+            Ok(true) => true,
+            Ok(false) => {
+                println!("  {} {n} is not installed via {}", "·".bright_black(), pm.name());
+                false
+            }
+            Err(_) => true, // let the manager decide
+        })
+        .cloned()
+        .collect();
+    if installed.is_empty() {
+        return Ok(());
+    }
+    if !confirm(&format!("Remove {} via {}?", installed.join(", ").cyan(), pm.name()), yes) {
+        println!("{} nothing changed", "·".bright_black());
+        return Ok(());
+    }
+    let results = pm.remove(&installed).await?;
+    print_result_summary(&results, "removed");
+    Ok(())
 }
 
 fn create_backend(system: &System, choice: BackendChoice) -> Result<Arc<dyn PackageManager>> {
@@ -516,7 +795,7 @@ fn show_available_managers() {
 
     // Language package managers
     println!("\n{}", "Language:".yellow());
-    for pm in ["pip", "cargo", "go", "npm"] {
+    for pm in ["pip", "cargo", "go", "npm", "deno", "pub"] {
         if available.contains(&pm) {
             println!("  {} {}", "✓".green(), pm);
         }
@@ -539,9 +818,8 @@ fn list_installed_packages(pm: &Arc<dyn PackageManager>) -> Result<()> {
 
     if installed.is_empty() {
         println!(
-            "{} {}",
-            "-->".green(),
-            "No packages recorded by this backend."
+            "{} No packages recorded by this backend.",
+            "-->".green()
         );
     } else {
         for (name, version) in installed {
@@ -555,32 +833,6 @@ fn list_installed_packages(pm: &Arc<dyn PackageManager>) -> Result<()> {
     }
     println!();
 
-    Ok(())
-}
-
-async fn maybe_notify_update() -> Result<()> {
-    if let Some(release) = update::fetch_newer_release(env!("CARGO_PKG_VERSION")).await? {
-        update::print_update_message(&release);
-        println!(
-            "{}",
-            "Set ZAP_DISABLE_UPDATE_CHECK=1 to disable automatic checks.".bright_black()
-        );
-    }
-    Ok(())
-}
-
-async fn run_self_update() -> Result<()> {
-    match update::fetch_newer_release(env!("CARGO_PKG_VERSION")).await {
-        Ok(Some(release)) => {
-            update::print_update_message(&release);
-        }
-        Ok(None) => {
-            print_success("zap is already up to date!");
-        }
-        Err(err) => {
-            print_warning(&format!("Failed to check for zap updates: {}", err));
-        }
-    }
     Ok(())
 }
 
@@ -823,37 +1075,6 @@ async fn interactive_mode(pm: &Arc<dyn PackageManager>) -> Result<()> {
     Ok(())
 }
 
-async fn update_packages(pm: &Arc<dyn PackageManager>) -> Result<()> {
-    print_info("Checking for updates...");
-
-    let updates = pm.check_updates().await?;
-
-    if updates.is_empty() {
-        print_success("All packages are up to date!");
-        return Ok(());
-    }
-
-    println!();
-    println!(
-        "{} updates available:",
-        updates.len().to_string().cyan().bold()
-    );
-    for pkg in &updates {
-        println!(
-            "  {} {} -> {}",
-            pkg.name.cyan(),
-            "(current)".bright_black(),
-            pkg.version.green()
-        );
-    }
-    println!();
-
-    let results = pm.update(&updates).await?;
-    print_install_summary(&results);
-
-    Ok(())
-}
-
 /// Install packages using multi-backend auto-detection
 async fn install_packages_multi(package_names: Vec<String>) -> Result<()> {
     if package_names.is_empty() {
@@ -863,6 +1084,9 @@ async fn install_packages_multi(package_names: Vec<String>) -> Result<()> {
 
     let multi = MultiBackend::new()
         .context("Failed to initialize multi-backend. Make sure at least one package manager is available.")?;
+    if multi.any_needs_root() && sudo::needs_sudo() {
+        sudo::ensure_password()?;
+    }
 
     let results = multi.install_auto(package_names).await?;
 
@@ -965,4 +1189,31 @@ async fn handle_zsh_command(cmd: ZshCommands, pm: &Arc<dyn PackageManager>) -> R
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rw(args: &[&str]) -> Vec<String> {
+        rewrite_backend_shorthand(args.iter().map(|s| s.to_string()).collect())
+    }
+
+    #[test]
+    fn backend_shorthand_skips_global_flags() {
+        assert_eq!(rw(&["zap", "pip", "install", "x"]), ["zap", "-b", "pip", "install", "x"]);
+        assert_eq!(rw(&["zap", "-y", "pip", "install", "x"]), ["zap", "-y", "-b", "pip", "install", "x"]);
+        assert_eq!(rw(&["zap", "--yes", "docker"]), ["zap", "--yes", "-b", "dockerhub"]);
+        // explicit backend: "pip" is then a package name, leave it alone
+        assert_eq!(rw(&["zap", "-b", "apt", "pip"]), ["zap", "-b", "apt", "pip"]);
+        assert_eq!(rw(&["zap", "ripgrep"]), ["zap", "ripgrep"]);
+    }
+
+    #[test]
+    fn command_words_are_not_implicit_packages() {
+        let p = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(check_implicit_packages(&p(&["ripgrep", "fd"])).is_ok());
+        assert!(check_implicit_packages(&p(&["pip", "install", "cowsay"])).is_err());
+        assert!(check_implicit_packages(&p(&["cowsay", "update"])).is_err());
+    }
 }

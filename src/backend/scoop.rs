@@ -4,9 +4,11 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use serde_json::Value;
 
+use std::collections::HashSet;
+
 use super::{
     bootstrap::{ensure_tool, BootstrapTarget},
-    InstallResult, Package, PackageExtra, PackageManager,
+    util, InstallResult, Package, PackageExtra, PackageManager,
 };
 
 /// Scoop backend for Windows
@@ -133,12 +135,21 @@ impl PackageManager for ScoopBackend {
 
         let json = Self::run_scoop_json(&["search", query])?;
         let mut packages = Self::parse_packages(&json);
+        packages.truncate(50);
 
-        for pkg in &mut packages {
-            pkg.installed = self.is_installed(&pkg.name).unwrap_or(false);
+        // One `scoop list` for the installed set (was one per result).
+        if !packages.is_empty() {
+            let installed: HashSet<String> = self
+                .list_installed()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect();
+            for pkg in &mut packages {
+                pkg.installed = installed.contains(&pkg.name);
+            }
         }
 
-        packages.truncate(50);
         Ok(packages)
     }
 
@@ -200,26 +211,112 @@ impl PackageManager for ScoopBackend {
 
     async fn check_updates(&self) -> Result<Vec<Package>> {
         let output = Self::run_scoop(&["status"])?;
-        // `scoop status` lists outdated apps, but parsing is complex; fallback to empty for now
-        let mut packages = vec![];
-        for line in output.lines() {
-            if !line.contains("->") {
-                continue;
-            }
-            let parts: Vec<_> = line.split_whitespace().collect();
-            if parts.len() >= 1 {
-                packages.push(Package {
-                    name: parts[0].to_string(),
-                    version: String::new(),
-                    description: None,
-                    popularity: 0.0,
-                    installed: true,
-                    maintainer: None,
-                    url: None,
-                    extra: PackageExtra::default(),
-                });
-            }
+        Ok(parse_status(&output))
+    }
+
+    async fn update(&self, packages: &[Package]) -> Result<Vec<InstallResult>> {
+        let names: Vec<&str> = packages.iter().map(|p| p.name.as_str()).collect();
+
+        // Bare `scoop update` only updates scoop itself; `*` means every app.
+        let mut args = vec!["update"];
+        if names.is_empty() {
+            println!("--> Updating all scoop apps...");
+            args.push("*");
+        } else {
+            args.extend(names.iter().copied());
         }
-        Ok(packages)
+
+        let status = util::run_inherit("scoop", &args).context("Failed to run scoop update")?;
+        let targets = if names.is_empty() { vec!["all"] } else { names };
+        Ok(util::batch_results(&targets, &status, "scoop update"))
+    }
+
+    async fn remove(&self, packages: &[String]) -> Result<Vec<InstallResult>> {
+        if packages.is_empty() {
+            return Ok(vec![]);
+        }
+
+        let mut args = vec!["uninstall"];
+        args.extend(packages.iter().map(String::as_str));
+
+        let status = util::run_inherit("scoop", &args).context("Failed to run scoop uninstall")?;
+        Ok(util::batch_results(packages, &status, "scoop uninstall"))
+    }
+}
+
+/// Parse `scoop status`: the table
+/// `Name | Installed Version | Latest Version | Missing Dependencies | Info`,
+/// or the older `name: 1.0 -> 1.1` lines.
+fn parse_status(stdout: &str) -> Vec<Package> {
+    let make = |name: &str, current: &str, latest: &str| {
+        let mut pkg = Package::new(name, latest);
+        pkg.installed = true;
+        pkg.extra.current_version = Some(current.to_string()).filter(|v| !v.is_empty());
+        pkg
+    };
+
+    let table = super::winget::parse_table(stdout);
+    if !table.is_empty() {
+        return table
+            .iter()
+            .filter_map(|cells| match cells.as_slice() {
+                // Rows without a latest version only report missing deps etc.
+                [name, current, latest, ..] if !name.is_empty() && !latest.is_empty() => {
+                    Some(make(name, current, latest))
+                }
+                _ => None,
+            })
+            .collect();
+    }
+
+    stdout
+        .lines()
+        .filter_map(|line| {
+            let (name, rest) = line.trim().split_once(':')?;
+            let (current, latest) = rest.split_once("->")?;
+            let latest = latest.split_whitespace().next()?;
+            Some(make(name.trim(), current.trim(), latest))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_status_table() {
+        let out = "\
+Scoop is up to date.
+
+Name    Installed Version Latest Version Missing Dependencies Info
+----    ----------------- -------------- -------------------- ----
+7zip    23.01             24.08
+nodejs  22.11.0           23.4.0                              Held package
+python  3.12.7                           libffi
+";
+        let pkgs = parse_status(out);
+        let got: Vec<(&str, &str, Option<&str>)> = pkgs
+            .iter()
+            .map(|p| (p.name.as_str(), p.version.as_str(), p.extra.current_version.as_deref()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("7zip", "24.08", Some("23.01")),
+                ("nodejs", "23.4.0", Some("22.11.0")),
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_status_arrows() {
+        let out = "Updates are available for:\n    git: 2.40.0 -> 2.41.0\n    curl: 8.1.0 -> 8.2.0\n";
+        let pkgs = parse_status(out);
+        assert_eq!(pkgs.len(), 2);
+        assert_eq!(pkgs[0].name, "git");
+        assert_eq!(pkgs[0].version, "2.41.0");
+        assert_eq!(pkgs[0].extra.current_version.as_deref(), Some("2.40.0"));
+        assert!(parse_status("Scoop is up to date.\nEverything is ok!\n").is_empty());
     }
 }

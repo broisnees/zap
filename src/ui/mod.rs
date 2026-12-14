@@ -973,6 +973,11 @@ pub fn print_search_results(packages: &[Package], pm_name: &str) {
 }
 
 pub fn print_install_summary(results: &[InstallResult]) {
+    print_result_summary(results, "installed");
+}
+
+/// One line per package (✓/✗), then a tally when anything failed.
+pub fn print_result_summary(results: &[InstallResult], verb: &str) {
     if results.is_empty() {
         return;
     }
@@ -996,7 +1001,7 @@ pub fn print_install_summary(results: &[InstallResult]) {
     let failed = results.len() - ok;
     if failed > 0 {
         println!(
-            " {} installed · {} failed",
+            " {} {verb} · {} failed",
             ok.to_string().green().bold(),
             failed.to_string().red().bold()
         );

@@ -4,10 +4,13 @@ version = "0.3.0"
 edition = "2021"
 description = "A fast, cross-platform universal package manager"
 authors = ["nees"]
+repository = "https://github.com/broisnees/zap"
+license = "MIT"
 
 [dependencies]
 # CLI and TUI
 clap = { version = "4.4", features = ["derive"] }
+clap_complete = "4.4"
 ratatui = "0.28"
 crossterm = { version = "0.28", features = ["event-stream"] }
 
@@ -16,38 +19,30 @@ tokio = { version = "1.35", features = ["full"] }
 async-trait = "0.1"
 
 # HTTP client
-reqwest = { version = "0.12", features = ["json", "gzip"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "gzip", "rustls-tls", "stream", "http2"] }
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 
-# Caching (embedded database)
-sled = "0.34"
-
-# Parallel processing
-rayon = "1.10"
 futures = "0.3"
 
 # Error handling
 anyhow = "1.0"
-thiserror = "1.0"
 semver = "1.0"
 
 # Misc utilities
 directories = "5.0"
-dirs = "5.0"
-chrono = { version = "0.4", features = ["serde"] }
 indicatif = "0.17"
-console = "0.15"
-dialoguer = "0.11"
 colored = "2.1"
 
-# Archive handling
+# Archive handling and integrity checks
+sha2 = "0.10"
 tar = "0.4"
 flate2 = "1.0"
 
-# Password handling
+[target.'cfg(unix)'.dependencies]
+# sudo password handling
 rpassword = "7.3"
 libc = "0.2"
 

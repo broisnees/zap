@@ -3,9 +3,11 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 
+use std::collections::HashSet;
+
 use super::{
     bootstrap::{ensure_tool, BootstrapTarget},
-    InstallResult, Package, PackageExtra, PackageManager,
+    util, InstallResult, Package, PackageExtra, PackageManager,
 };
 
 /// Chocolatey backend for Windows
@@ -144,12 +146,21 @@ impl PackageManager for ChocoBackend {
 
         let stdout = Self::run_choco(&["search", query, "--limitoutput"])?;
         let mut packages = self.parse_limitoutput(&stdout);
+        packages.truncate(50);
 
-        for pkg in &mut packages {
-            pkg.installed = self.is_installed(&pkg.name).unwrap_or(false);
+        // One `choco list` for the installed set (was one per result).
+        if !packages.is_empty() {
+            let installed: HashSet<String> = self
+                .list_installed()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(name, _)| name.to_ascii_lowercase())
+                .collect();
+            for pkg in &mut packages {
+                pkg.installed = installed.contains(&pkg.name.to_ascii_lowercase());
+            }
         }
 
-        packages.truncate(50);
         Ok(packages)
     }
 
@@ -212,6 +223,83 @@ impl PackageManager for ChocoBackend {
 
     async fn check_updates(&self) -> Result<Vec<Package>> {
         let stdout = Self::run_choco(&["outdated", "--limitoutput"])?;
-        Ok(self.parse_limitoutput(&stdout))
+        Ok(parse_outdated(&stdout))
+    }
+
+    async fn update(&self, packages: &[Package]) -> Result<Vec<InstallResult>> {
+        let names: Vec<&str> = packages.iter().map(|p| p.name.as_str()).collect();
+
+        let mut args = vec!["upgrade"];
+        if names.is_empty() {
+            println!("--> Upgrading all choco packages...");
+            args.push("all");
+        } else {
+            args.extend(names.iter().copied());
+        }
+        args.push("-y");
+
+        let status = util::run_inherit("choco", &args).context("Failed to run choco upgrade")?;
+        let targets = if names.is_empty() { vec!["all"] } else { names };
+        Ok(util::batch_results(&targets, &status, "choco upgrade"))
+    }
+
+    async fn remove(&self, packages: &[String]) -> Result<Vec<InstallResult>> {
+        if packages.is_empty() {
+            return Ok(vec![]);
+        }
+
+        let mut args = vec!["uninstall"];
+        args.extend(packages.iter().map(String::as_str));
+        args.push("-y");
+
+        let status = util::run_inherit("choco", &args).context("Failed to run choco uninstall")?;
+        Ok(util::batch_results(packages, &status, "choco uninstall"))
+    }
+}
+
+/// Parse `choco outdated --limitoutput`: `name|current|available|pinned`.
+fn parse_outdated(stdout: &str) -> Vec<Package> {
+    stdout
+        .lines()
+        .filter_map(|line| {
+            let mut cols = line.trim().split('|');
+            let (name, current, available) = (cols.next()?, cols.next()?, cols.next()?);
+            let pinned = cols.next().is_some_and(|p| p.eq_ignore_ascii_case("true"));
+            if name.is_empty() || available.is_empty() || pinned {
+                return None;
+            }
+            let mut pkg = Package::new(name, available);
+            pkg.installed = true;
+            pkg.extra.current_version = Some(current.to_string()).filter(|v| !v.is_empty());
+            Some(pkg)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_outdated() {
+        let out = "\
+git|2.46.0|2.47.1|false
+7zip|23.1.0|24.8.0|false
+nodejs|22.11.0|23.4.0|true
+";
+        let pkgs = parse_outdated(out);
+        let got: Vec<(&str, &str, Option<&str>)> = pkgs
+            .iter()
+            .map(|p| (p.name.as_str(), p.version.as_str(), p.extra.current_version.as_deref()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("git", "2.47.1", Some("2.46.0")),
+                ("7zip", "24.8.0", Some("23.1.0")),
+            ]
+        );
+        assert!(pkgs.iter().all(|p| p.installed));
+        assert!(parse_outdated("").is_empty());
     }
 }

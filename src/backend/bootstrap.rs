@@ -6,6 +6,7 @@ use anyhow::{Context, Result};
 
 #[cfg(not(target_os = "windows"))]
 use super::sudo;
+use super::util::command_exists;
 
 static AUTO_APPROVE: AtomicBool = AtomicBool::new(false);
 
@@ -16,13 +17,15 @@ pub enum BootstrapTarget {
     Scoop,
     Choco,
     Python,
+    /// pipx: installs Python apps on OS-managed Pythons (PEP 668).
+    Pipx,
 }
 
 pub fn set_auto_approve(value: bool) {
     AUTO_APPROVE.store(value, Ordering::Relaxed);
 }
 
-fn auto_approve() -> bool {
+pub fn auto_approve() -> bool {
     AUTO_APPROVE.load(Ordering::Relaxed)
 }
 
@@ -83,6 +86,7 @@ impl BootstrapTarget {
             Self::Scoop => "Scoop",
             Self::Choco => "Chocolatey",
             Self::Python => "Python",
+            Self::Pipx => "pipx",
         }
     }
 
@@ -92,13 +96,14 @@ impl BootstrapTarget {
             Self::Scoop => Some("scoop"),
             Self::Choco => Some("choco"),
             Self::Python => None,
+            Self::Pipx => Some("pipx"),
         }
     }
 
     fn supported_on_current_platform(&self) -> bool {
         match self {
             Self::Winget | Self::Scoop | Self::Choco => cfg!(target_os = "windows"),
-            Self::Python => true,
+            Self::Python | Self::Pipx => true,
         }
     }
 
@@ -117,6 +122,7 @@ impl BootstrapTarget {
             Self::Scoop => install_scoop(),
             Self::Choco => install_choco(),
             Self::Python => install_python(),
+            Self::Pipx => install_pipx(),
         }
     }
 }
@@ -166,6 +172,41 @@ iex ((New-Object System.Net.WebClient).DownloadString('https://community.chocola
 "#;
     run_powershell(script)?;
     Ok(())
+}
+
+/// pipx from the system package manager (distros ship it for exactly this
+/// reason), else from pip for Pythons that still allow user installs.
+fn install_pipx() -> Result<()> {
+    #[cfg(not(target_os = "windows"))]
+    {
+        let sys: Option<&[&str]> = if command_exists("apt-get") {
+            Some(&["apt-get", "install", "-y", "pipx"])
+        } else if command_exists("dnf") {
+            Some(&["dnf", "install", "-y", "pipx"])
+        } else if command_exists("pacman") {
+            Some(&["pacman", "-S", "--needed", "--noconfirm", "python-pipx"])
+        } else if command_exists("zypper") {
+            Some(&["zypper", "--non-interactive", "install", "python3-pipx"])
+        } else {
+            None
+        };
+        if let Some(args) = sys {
+            println!("--> Installing pipx via {}...", args[0]);
+            return run_sudo_cmd(args);
+        }
+        if command_exists("brew") {
+            let mut cmd = Command::new("brew");
+            cmd.args(["install", "pipx"]);
+            return run_command(cmd, "brew install pipx");
+        }
+    }
+    let python = ["python3", "python", "py"]
+        .into_iter()
+        .find(|c| command_exists(c))
+        .ok_or_else(|| anyhow::anyhow!("Python is not installed"))?;
+    let mut cmd = Command::new(python);
+    cmd.args(["-m", "pip", "install", "--user", "pipx"]);
+    run_command(cmd, "pip install --user pipx")
 }
 
 fn install_python() -> Result<()> {
@@ -229,7 +270,7 @@ fn install_python_posix() -> Result<()> {
     }
 
     if command_exists("pacman") {
-        run_sudo_cmd(&["pacman", "-Sy", "--noconfirm", "python", "python-pip"])?;
+        run_sudo_cmd(&["pacman", "-S", "--needed", "--noconfirm", "python", "python-pip"])?;
         return Ok(());
     }
 
@@ -297,22 +338,3 @@ fn run_sudo_cmd(_args: &[&str]) -> Result<()> {
     anyhow::bail!("run_sudo_cmd should not be called on Windows");
 }
 
-fn command_exists(cmd: &str) -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        Command::new("where")
-            .arg(cmd)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    {
-        Command::new("which")
-            .arg(cmd)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-    }
-}

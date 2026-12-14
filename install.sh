@@ -1,13 +1,16 @@
 #!/bin/bash
 #
 # zap installer script
-# Usage: curl -fsSL https://raw.githubusercontent.com/broisnischal/zap/master/install.sh | bash
+# Usage: curl -fsSL https://raw.githubusercontent.com/broisnees/zap/master/install.sh | bash
+#        ... | bash -s v0.3.0      # a specific version ("latest" also works)
+#
+# Already installed? `zap self-update` does the same thing in place.
 #
 
 set -e
 
 # Configuration
-REPO="broisnischal/zap"
+REPO="broisnees/zap"
 INSTALL_DIR="${ZAP_INSTALL_DIR:-$HOME/.local/bin}"
 BINARY_NAME="zap"
 
@@ -39,7 +42,7 @@ warn() {
 }
 
 error() {
-    echo -e "${RED}error:${NC} $1"
+    echo -e "${RED}error:${NC} $1" >&2
     exit 1
 }
 
@@ -76,7 +79,13 @@ get_target() {
 
 get_latest_version() {
     local version
-    version=$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
+    version=$(curl -fsSL --connect-timeout 10 --max-time 30 "https://api.github.com/repos/${REPO}/releases/latest" 2>/dev/null | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
+
+    # API rate-limited (60 req/h per IP)? The releases/latest redirect isn't.
+    if [ -z "$version" ]; then
+        version=$(curl -fsSLI --connect-timeout 10 --max-time 30 -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest" 2>/dev/null | sed -E 's#.*/tag/##')
+        case "$version" in */*|"") version="" ;; esac
+    fi
     
     if [ -z "$version" ]; then
         error "Failed to fetch latest version. Check your internet connection."
@@ -96,17 +105,45 @@ download_and_install() {
     
     info "Downloading zap ${version} for ${target}..."
     
-    if ! curl -fsSL "$url" -o "$tmp_dir/zap.tar.gz"; then
+    if ! curl -fsSL --connect-timeout 15 --retry 2 "$url" -o "$tmp_dir/zap.tar.gz"; then
         error "Failed to download from ${url}"
     fi
     
+    verify_checksum "$version" "$target" "$tmp_dir/zap.tar.gz"
+
     info "Extracting..."
     tar -xzf "$tmp_dir/zap.tar.gz" -C "$tmp_dir"
-    
+
     info "Installing to ${INSTALL_DIR}..."
     mkdir -p "$INSTALL_DIR"
-    mv "$tmp_dir/zap" "$INSTALL_DIR/$BINARY_NAME"
-    chmod +x "$INSTALL_DIR/$BINARY_NAME"
+    # Stage next to the target, then rename: an existing zap is replaced in
+    # one atomic step, even while it's running.
+    cp "$tmp_dir/zap" "$INSTALL_DIR/.zap.new"
+    chmod 755 "$INSTALL_DIR/.zap.new"
+    mv -f "$INSTALL_DIR/.zap.new" "$INSTALL_DIR/$BINARY_NAME"
+}
+
+verify_checksum() {
+    local version="$1" target="$2" file="$3" sums expected actual
+    sums=$(curl -fsSL --connect-timeout 10 --max-time 30 "https://github.com/${REPO}/releases/download/${version}/checksums.txt" 2>/dev/null) || {
+        warn "No checksums.txt for ${version}; skipping verification"
+        return 0
+    }
+    expected=$(printf '%s\n' "$sums" | grep "zap-${target}.tar.gz" | awk '{print $1}' | head -n1)
+    if [ -z "$expected" ]; then
+        warn "No checksum listed for zap-${target}.tar.gz; skipping verification"
+        return 0
+    fi
+    if command -v sha256sum >/dev/null 2>&1; then
+        actual=$(sha256sum "$file" | awk '{print $1}')
+    elif command -v shasum >/dev/null 2>&1; then
+        actual=$(shasum -a 256 "$file" | awk '{print $1}')
+    else
+        warn "sha256sum/shasum not found; skipping verification"
+        return 0
+    fi
+    [ "$actual" = "$expected" ] || error "Checksum mismatch for zap-${target}.tar.gz (expected $expected, got $actual)"
+    info "Checksum verified"
 }
 
 check_path() {
@@ -144,11 +181,11 @@ main() {
     info "Target: ${target}"
     
     # Get version (from argument or latest)
-    if [ -n "$1" ]; then
-        version="$1"
-    else
-        version=$(get_latest_version)
-    fi
+    case "${1:-latest}" in
+        latest) version=$(get_latest_version) ;;
+        v*)     version="$1" ;;
+        *)      version="v$1" ;;
+    esac
     
     info "Version: ${version}"
     

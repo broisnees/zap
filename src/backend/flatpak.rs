@@ -1,7 +1,9 @@
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use std::collections::{HashMap, HashSet};
 use std::process::{Command, Stdio};
 
+use super::util::{self, command_exists};
 use super::{InstallResult, Package, PackageExtra, PackageManager};
 
 /// Flatpak package manager backend
@@ -89,11 +91,10 @@ impl FlatpakBackend {
                             description = value.to_string();
                         }
                     }
-                    "Homepage" => {
-                        if !value.is_empty() {
+                    "Homepage"
+                        if !value.is_empty() => {
                             url = Some(value.to_string());
                         }
-                    }
                     _ => {}
                 }
             }
@@ -147,13 +148,20 @@ impl PackageManager for FlatpakBackend {
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         let mut packages = self.parse_flatpak_search(&stdout);
+        packages.truncate(30);
 
-        // Check which are installed
-        for pkg in &mut packages {
-            pkg.installed = self.is_installed(&pkg.name).unwrap_or(false);
+        // One `flatpak list` for the installed set (was one `flatpak info`
+        // per result, before truncating).
+        if !packages.is_empty() {
+            let installed: HashSet<String> = installed_refs()
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect();
+            for pkg in &mut packages {
+                pkg.installed = installed.contains(&pkg.name);
+            }
         }
 
-        packages.truncate(30);
         Ok(packages)
     }
 
@@ -256,57 +264,140 @@ impl PackageManager for FlatpakBackend {
 
     async fn check_updates(&self) -> Result<Vec<Package>> {
         let output = Command::new("flatpak")
-            .args(["remote-ls", "--updates"])
+            .args(["remote-ls", "--updates", "--columns=application,version"])
             .output()
             .context("Failed to check for updates")?;
 
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let mut updates = vec![];
-
-        for line in stdout.lines() {
-            let parts: Vec<&str> = line.split('\t').collect();
-            if let Some(app_id) = parts.first() {
-                let app_id = app_id.trim();
-                if !app_id.is_empty() {
-                    if let Ok(info_results) = self.info(&[app_id]).await {
-                        if let Some(pkg) = info_results.into_iter().next() {
-                            updates.push(pkg);
-                        }
-                    }
-                }
-            }
+        if !output.status.success() {
+            anyhow::bail!(
+                "flatpak remote-ls --updates failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
         }
 
+        let mut updates = parse_remote_ls_updates(&String::from_utf8_lossy(&output.stdout));
+        if !updates.is_empty() {
+            // Installed versions of everything (apps and runtimes) in one call.
+            let current: HashMap<String, String> = installed_refs().into_iter().collect();
+            for pkg in &mut updates {
+                pkg.extra.current_version =
+                    current.get(&pkg.name).filter(|v| !v.is_empty()).cloned();
+            }
+        }
         Ok(updates)
     }
 
-    async fn update(&self, _packages: &[Package]) -> Result<Vec<InstallResult>> {
-        println!("--> Updating all flatpak packages...");
+    async fn update(&self, packages: &[Package]) -> Result<Vec<InstallResult>> {
+        let names: Vec<&str> = packages.iter().map(|p| p.name.as_str()).collect();
 
-        let status = Command::new("flatpak")
-            .args(["update", "-y"])
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .status()
-            .context("Failed to run flatpak update")?;
+        if names.is_empty() {
+            println!("--> Updating all flatpak packages...");
+        } else {
+            println!("--> Updating flatpak packages...");
+        }
+        let mut args = vec!["update", "-y"];
+        args.extend(names.iter().copied());
 
-        Ok(vec![InstallResult {
-            package: "all".to_string(),
-            success: status.success(),
-            message: if status.success() {
-                None
-            } else {
-                Some("flatpak update failed".to_string())
-            },
-        }])
+        let status = util::run_inherit("flatpak", &args).context("Failed to run flatpak update")?;
+        let targets = if names.is_empty() { vec!["all"] } else { names };
+        Ok(util::batch_results(&targets, &status, "flatpak update"))
+    }
+
+    async fn remove(&self, packages: &[String]) -> Result<Vec<InstallResult>> {
+        if packages.is_empty() {
+            return Ok(vec![]);
+        }
+
+        let mut args = vec!["uninstall", "-y"];
+        args.extend(packages.iter().map(String::as_str));
+
+        let status =
+            util::run_inherit("flatpak", &args).context("Failed to run flatpak uninstall")?;
+        Ok(util::batch_results(packages, &status, "flatpak uninstall"))
     }
 }
 
-fn command_exists(cmd: &str) -> bool {
-    Command::new("which")
-        .arg(cmd)
+/// (application id, version) of every installed app and runtime.
+fn installed_refs() -> Vec<(String, String)> {
+    Command::new("flatpak")
+        .args(["list", "--columns=application,version"])
         .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| parse_columns(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or_default()
+}
+
+/// Parse tab-separated `application<TAB>version` rows (version may be empty).
+fn parse_columns(stdout: &str) -> Vec<(String, String)> {
+    stdout
+        .lines()
+        .filter_map(|line| {
+            let mut cols = line.split('\t');
+            let id = cols.next()?.trim();
+            // Empty lines, and the "Application ID" header some versions print.
+            if id.is_empty() || id.contains(char::is_whitespace) {
+                return None;
+            }
+            let version = cols.next().unwrap_or("").trim();
+            Some((id.to_string(), version.to_string()))
+        })
+        .collect()
+}
+
+/// Parse `flatpak remote-ls --updates --columns=application,version`.
+fn parse_remote_ls_updates(stdout: &str) -> Vec<Package> {
+    let mut seen = HashSet::new();
+    parse_columns(stdout)
+        .into_iter()
+        // The same app can be listed for several branches/arches.
+        .filter(|(id, _)| seen.insert(id.clone()))
+        .map(|(id, version)| {
+            let mut pkg = Package::new(id, version);
+            pkg.installed = true;
+            pkg
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_remote_ls_updates() {
+        let out = "\
+org.mozilla.firefox\t133.0.3
+org.freedesktop.Platform.GL.default\t24.3.1
+org.freedesktop.Platform.GL.default\t24.3.1
+org.gnome.Platform\t
+";
+        let pkgs = parse_remote_ls_updates(out);
+        let got: Vec<(&str, &str)> = pkgs
+            .iter()
+            .map(|p| (p.name.as_str(), p.version.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("org.mozilla.firefox", "133.0.3"),
+                ("org.freedesktop.Platform.GL.default", "24.3.1"),
+                ("org.gnome.Platform", ""),
+            ]
+        );
+        assert!(pkgs.iter().all(|p| p.installed));
+        assert!(parse_remote_ls_updates("").is_empty());
+    }
+
+    #[test]
+    fn parses_list_columns() {
+        let out = "Application ID\tVersion\norg.mozilla.firefox\t132.0.2\norg.gnome.Platform\n";
+        assert_eq!(
+            parse_columns(out),
+            vec![
+                ("org.mozilla.firefox".to_string(), "132.0.2".to_string()),
+                ("org.gnome.Platform".to_string(), String::new()),
+            ]
+        );
+    }
 }

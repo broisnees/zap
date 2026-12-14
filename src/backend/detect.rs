@@ -1,3 +1,4 @@
+use super::util::command_exists;
 use std::process::Command;
 
 /// Detected system/distro information
@@ -23,50 +24,6 @@ pub enum System {
     Unknown(String),
 }
 
-impl System {
-    pub fn package_manager_name(&self) -> &str {
-        match self {
-            System::Arch => "AUR + pacman",
-            System::Debian | System::Ubuntu => "APT",
-            System::Fedora => "DNF",
-            System::OpenSUSE => "zypper",
-            System::FreeBSD => "pkg",
-            System::MacOS => "Homebrew",
-            System::Windows => {
-                if command_exists("winget") {
-                    "winget"
-                } else if command_exists("scoop") {
-                    "Scoop"
-                } else if command_exists("choco") {
-                    "Chocolatey"
-                } else {
-                    "winget/scoop/choco"
-                }
-            }
-            System::Unknown(_) => "Unknown",
-        }
-    }
-
-    pub fn is_linux(&self) -> bool {
-        matches!(
-            self,
-            System::Arch | System::Debian | System::Ubuntu | System::Fedora | System::OpenSUSE
-        )
-    }
-
-    pub fn is_bsd(&self) -> bool {
-        matches!(self, System::FreeBSD)
-    }
-
-    pub fn is_macos(&self) -> bool {
-        matches!(self, System::MacOS)
-    }
-
-    pub fn is_windows(&self) -> bool {
-        matches!(self, System::Windows)
-    }
-}
-
 /// Detect the current operating system and distribution
 pub fn detect_system() -> System {
     // Check for Windows first
@@ -82,16 +39,6 @@ pub fn detect_system() -> System {
     // Check for FreeBSD
     if cfg!(target_os = "freebsd") {
         return System::FreeBSD;
-    }
-
-    // On Unix-like systems, check uname first for BSD
-    if let Ok(output) = Command::new("uname").arg("-s").output() {
-        let os = String::from_utf8_lossy(&output.stdout)
-            .trim()
-            .to_lowercase();
-        if os.contains("freebsd") {
-            return System::FreeBSD;
-        }
     }
 
     // On Linux, check /etc/os-release
@@ -213,7 +160,8 @@ pub fn detect_available_package_managers() -> Vec<&'static str> {
     if command_exists("pacman") {
         managers.push("pacman");
     }
-    if command_exists("yay") || command_exists("paru") {
+    // zap builds AUR packages itself with makepkg; yay/paru are not required.
+    if command_exists("makepkg") {
         managers.push("aur");
     }
     if command_exists("apt") || command_exists("apt-get") {
@@ -272,25 +220,6 @@ pub fn detect_available_package_managers() -> Vec<&'static str> {
     managers
 }
 
-fn command_exists(cmd: &str) -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        Command::new("where")
-            .arg(cmd)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    {
-        Command::new("which")
-            .arg(cmd)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -301,7 +230,6 @@ mod tests {
         let system = detect_system();
         // Just ensure it doesn't panic
         println!("Detected system: {:?}", system);
-        println!("Package manager: {}", system.package_manager_name());
     }
 
     #[test]

@@ -5,6 +5,7 @@ pub mod brew;
 pub mod cargo;
 pub mod choco;
 mod detect;
+pub mod util;
 pub mod deno;
 pub mod dnf;
 pub mod dockerhub;
@@ -64,6 +65,14 @@ pub struct PackageExtra {
     pub brew_cask: Option<bool>,
 
     // Common
+    /// Installed version when this record describes an available update
+    /// (`version` then holds the new one).
+    #[serde(default)]
+    pub current_version: Option<String>,
+    /// Which tool owns this install when a backend fronts several
+    /// (pip: "pipx" vs "pip").
+    #[serde(default)]
+    pub origin: Option<String>,
     #[serde(default)]
     pub depends: Vec<String>,
     #[serde(default)]
@@ -88,11 +97,8 @@ impl Package {
         }
     }
 
-    pub fn with_description(mut self, desc: Option<String>) -> Self {
-        self.description = desc;
-        self
-    }
 
+    #[cfg(test)]
     pub fn with_popularity(mut self, pop: f64) -> Self {
         self.popularity = pop;
         self
@@ -131,112 +137,36 @@ pub trait PackageManager: Send + Sync {
     /// Get list of installed packages (that this manager handles)
     fn list_installed(&self) -> Result<Vec<(String, String)>>; // (name, version)
 
-    /// Update/upgrade packages
+    /// Upgrade packages. An empty slice means "upgrade everything this
+    /// manager owns". Backends should upgrade in place (never mark packages as
+    /// explicitly installed, never do partial upgrades).
     async fn update(&self, packages: &[Package]) -> Result<Vec<InstallResult>> {
         // Default implementation: just reinstall
         self.install(packages).await
     }
 
-    /// Check which installed packages have updates available
+    /// Check which installed packages have updates available.
+    ///
+    /// Each returned package carries the *new* version in `version` and the
+    /// installed one in `extra.current_version` when the manager reports it.
+    /// Must not spawn a process or request per package: parse the manager's
+    /// own "outdated" listing in one call.
     async fn check_updates(&self) -> Result<Vec<Package>>;
+
+    /// Uninstall packages by name.
+    async fn remove(&self, packages: &[String]) -> Result<Vec<InstallResult>> {
+        let _ = packages;
+        anyhow::bail!("{} does not support removing packages yet", self.name())
+    }
+
+    /// Whether this manager needs root (sudo) to install/upgrade/remove.
+    fn needs_root(&self) -> bool {
+        false
+    }
 }
 
 impl fmt::Display for Package {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} {}", self.name, self.version)
-    }
-}
-
-/// Available package manager types
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PackageManagerType {
-    // Native system package managers
-    Apt,
-    Aur,
-    Brew,
-    Winget,
-    Scoop,
-    Choco,
-    Dnf,
-    Pacman,
-    Pkg,
-    Zypper,
-    // Universal package managers
-    Flatpak,
-    Snap,
-    // Language package managers
-    Cargo,
-    Go,
-    Pip,
-    Npm,
-}
-
-impl PackageManagerType {
-    pub fn name(&self) -> &'static str {
-        match self {
-            Self::Apt => "APT",
-            Self::Aur => "AUR",
-            Self::Brew => "Homebrew",
-            Self::Winget => "winget",
-            Self::Scoop => "Scoop",
-            Self::Choco => "Chocolatey",
-            Self::Dnf => "DNF",
-            Self::Pacman => "pacman",
-            Self::Pkg => "pkg",
-            Self::Zypper => "zypper",
-            Self::Flatpak => "Flatpak",
-            Self::Snap => "Snap",
-            Self::Cargo => "Cargo",
-            Self::Go => "Go",
-            Self::Pip => "pip",
-            Self::Npm => "npm",
-        }
-    }
-
-    pub fn id(&self) -> &'static str {
-        match self {
-            Self::Apt => "apt",
-            Self::Aur => "aur",
-            Self::Brew => "brew",
-            Self::Winget => "winget",
-            Self::Scoop => "scoop",
-            Self::Choco => "choco",
-            Self::Dnf => "dnf",
-            Self::Pacman => "pacman",
-            Self::Pkg => "pkg",
-            Self::Zypper => "zypper",
-            Self::Flatpak => "flatpak",
-            Self::Snap => "snap",
-            Self::Cargo => "cargo",
-            Self::Go => "go",
-            Self::Pip => "pip",
-            Self::Npm => "npm",
-        }
-    }
-
-    /// Get all system package manager types
-    pub fn system_managers() -> &'static [Self] {
-        &[
-            Self::Apt,
-            Self::Aur,
-            Self::Brew,
-            Self::Winget,
-            Self::Scoop,
-            Self::Choco,
-            Self::Dnf,
-            Self::Pacman,
-            Self::Pkg,
-            Self::Zypper,
-        ]
-    }
-
-    /// Get all universal package manager types
-    pub fn universal_managers() -> &'static [Self] {
-        &[Self::Flatpak, Self::Snap]
-    }
-
-    /// Get all language package manager types
-    pub fn language_managers() -> &'static [Self] {
-        &[Self::Cargo, Self::Go, Self::Pip, Self::Npm]
     }
 }
