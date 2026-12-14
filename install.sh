@@ -1,7 +1,7 @@
 #!/bin/bash
 #
 # zap installer script
-# Usage: curl -fsSL https://raw.githubusercontent.com/broisnees/zap/master/install.sh | bash
+# Usage: curl -fsSL https://raw.githubusercontent.com/panelab/zap/master/install.sh | bash
 #        ... | bash -s v0.3.0      # a specific version ("latest" also works)
 #
 # Already installed? `zap self-update` does the same thing in place.
@@ -10,7 +10,7 @@
 set -e
 
 # Configuration
-REPO="broisnees/zap"
+REPO="panelab/zap"
 INSTALL_DIR="${ZAP_INSTALL_DIR:-$HOME/.local/bin}"
 BINARY_NAME="zap"
 
