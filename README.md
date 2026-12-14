@@ -226,6 +226,23 @@ zap npm remove typescript
 zap -y remove sl           # no confirmation
 ```
 
+### Python packages (pip)
+
+zap picks the right way to install for your Python:
+
+- **In a virtualenv / conda env**: `pip install` into that environment.
+- **OS-managed Python** (Ubuntu/Debian 23.04+, Fedora 38+, Arch, Homebrew — "externally managed", PEP 668):
+  command-line apps are installed with [pipx](https://pipx.pypa.io) (zap offers to install pipx if it's missing),
+  and `zap pip update` only touches your pipx apps and user packages, never the OS's own `python3-*` libraries.
+  Libraries belong in a virtualenv: `python3 -m venv .venv && . .venv/bin/activate && zap pip install requests`.
+- **Anywhere else**: `pip install --user`.
+
+```bash
+zap pip install httpie black   # pipx on OS-managed Pythons
+zap pip outdated
+zap pip update
+```
+
 ### Shell Completions
 ```bash
 zap completions bash > ~/.local/share/bash-completion/completions/zap
@@ -366,6 +383,7 @@ Re-running the install script also works and replaces the old binary in place:
 |----------|-------------|---------|
 | `ZAP_PARALLEL_DOWNLOADS` | Simultaneous downloads (apt archives, AUR PKGBUILDs). `1` turns parallel downloads off | `8` |
 | `ZAP_DISABLE_UPDATE_CHECK` | Don't check GitHub for a newer zap | unset |
+| `ZAP_APT_REFRESH` | Always run `apt-get update` before checking (normally skipped if zap ran it in the last 10 minutes) | unset |
 | `GITHUB_TOKEN` / `GH_TOKEN` | Used for release lookups if set (avoids GitHub's anonymous rate limit) | unset |
 | `ZAP_INSTALL_DIR` | Installation directory for the install script | `~/.local/bin` |
 
