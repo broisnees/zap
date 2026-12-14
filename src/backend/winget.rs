@@ -4,9 +4,11 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use serde_json::Value;
 
+use std::collections::HashSet;
+
 use super::{
     bootstrap::{ensure_tool, BootstrapTarget},
-    InstallResult, Package, PackageExtra, PackageManager,
+    util, InstallResult, Package, PackageExtra, PackageManager,
 };
 
 /// Windows `winget` package manager backend
@@ -84,6 +86,18 @@ impl WingetBackend {
                 (None, None) => None,
             };
 
+            // Upgrade listings carry the new version separately.
+            let available = entry
+                .get("AvailableVersion")
+                .or_else(|| entry.get("Available"))
+                .and_then(|v| v.as_str())
+                .filter(|v| !v.is_empty())
+                .map(|s| s.to_string());
+            let (version, current_version) = match available {
+                Some(new) => (new, Some(version).filter(|v| !v.is_empty())),
+                None => (version, None),
+            };
+
             let mut pkg = Package {
                 name: id.clone(),
                 version,
@@ -92,7 +106,10 @@ impl WingetBackend {
                 installed: false,
                 maintainer: publisher,
                 url: None,
-                extra: PackageExtra::default(),
+                extra: PackageExtra {
+                    current_version,
+                    ..Default::default()
+                },
             };
 
             if let Some(tags) = entry
@@ -162,12 +179,21 @@ impl PackageManager for WingetBackend {
 
         let json = Self::run_winget_json(&["search", "--query", query])?;
         let mut packages = Self::parse_packages(&json);
+        packages.truncate(40);
 
-        for pkg in &mut packages {
-            pkg.installed = self.is_installed(&pkg.name).unwrap_or(false);
+        // One `winget list` for the installed set (was one per result).
+        if !packages.is_empty() {
+            let installed: HashSet<String> = self
+                .list_installed()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect();
+            for pkg in &mut packages {
+                pkg.installed = installed.contains(&pkg.name);
+            }
         }
 
-        packages.truncate(40);
         Ok(packages)
     }
 
@@ -238,7 +264,175 @@ impl PackageManager for WingetBackend {
     }
 
     async fn check_updates(&self) -> Result<Vec<Package>> {
-        let json = Self::run_winget_json(&["upgrade"])?;
-        Ok(Self::parse_packages(&json))
+        let mut updates = match Self::run_winget_json(&["upgrade"]) {
+            Ok(json) => Self::parse_packages(&json),
+            // Released winget has no JSON output for `upgrade`: read the table.
+            Err(_) => {
+                let stdout = Self::run_winget(&["upgrade", "--accept-source-agreements"])?;
+                parse_upgrade_table(&stdout)
+            }
+        };
+        for pkg in &mut updates {
+            pkg.installed = true;
+        }
+        Ok(updates)
+    }
+
+    async fn update(&self, packages: &[Package]) -> Result<Vec<InstallResult>> {
+        const AGREE: [&str; 2] = ["--accept-package-agreements", "--accept-source-agreements"];
+
+        if packages.is_empty() {
+            println!("--> Upgrading all winget packages...");
+            let mut args = vec!["upgrade", "--all"];
+            args.extend(AGREE);
+            let status = util::run_inherit("winget", &args).context("Failed to run winget upgrade")?;
+            return Ok(util::batch_results(&["all"], &status, "winget upgrade"));
+        }
+
+        let mut results = vec![];
+        for pkg in packages {
+            println!("--> Upgrading {} with winget...", pkg.name);
+            let mut args = vec!["upgrade", "--id", pkg.name.as_str(), "--exact"];
+            args.extend(AGREE);
+            let status = util::run_inherit("winget", &args).context("Failed to run winget upgrade")?;
+            results.extend(util::batch_results(&[&pkg.name], &status, "winget upgrade"));
+        }
+        Ok(results)
+    }
+
+    async fn remove(&self, packages: &[String]) -> Result<Vec<InstallResult>> {
+        let mut results = vec![];
+        for id in packages {
+            let status = util::run_inherit(
+                "winget",
+                &["uninstall", "--id", id, "-e", "--accept-source-agreements"],
+            )
+            .context("Failed to run winget uninstall")?;
+            results.extend(util::batch_results(&[id], &status, "winget uninstall"));
+        }
+        Ok(results)
+    }
+}
+
+/// Split the first fixed-width table in `stdout` (a header row followed by a
+/// `----` rule) into rows of trimmed cells. Column bounds come from the dash
+/// runs in the rule when it has gaps (scoop), otherwise from the header
+/// words (winget draws one unbroken rule). Rows end at the first blank line.
+pub(super) fn parse_table(stdout: &str) -> Vec<Vec<String>> {
+    // Progress spinners are redrawn with `\r`; keep what was drawn last.
+    let lines: Vec<&str> = stdout
+        .lines()
+        .map(|l| l.rsplit('\r').next().unwrap_or(l))
+        .collect();
+    let is_rule = |l: &str| {
+        let t = l.trim();
+        t.len() >= 3 && t.chars().all(|c| c == '-' || c == ' ')
+    };
+    let Some(rule_idx) = lines.iter().position(|l| is_rule(l)) else {
+        return vec![];
+    };
+    if rule_idx == 0 {
+        return vec![];
+    }
+
+    let starts_of = |line: &str, mark: fn(char) -> bool| -> Vec<usize> {
+        let mut starts = vec![];
+        let mut prev_mark = false;
+        for (i, c) in line.chars().enumerate() {
+            let m = mark(c);
+            if m && !prev_mark {
+                starts.push(i);
+            }
+            prev_mark = m;
+        }
+        starts
+    };
+    let rule = lines[rule_idx];
+    let mut starts = starts_of(rule, |c| c == '-');
+    if starts.len() < 2 {
+        starts = starts_of(lines[rule_idx - 1], |c| !c.is_whitespace());
+    }
+
+    let mut rows = vec![];
+    for line in &lines[rule_idx + 1..] {
+        if line.trim().is_empty() {
+            break;
+        }
+        let chars: Vec<char> = line.chars().collect();
+        let cells = starts
+            .iter()
+            .enumerate()
+            .map(|(k, &start)| {
+                let end = starts.get(k + 1).copied().unwrap_or(chars.len()).min(chars.len());
+                let start = start.min(end);
+                chars[start..end].iter().collect::<String>().trim().to_string()
+            })
+            .collect();
+        rows.push(cells);
+    }
+    rows
+}
+
+/// Parse the `winget upgrade` table: `Name  Id  Version  Available  Source`.
+fn parse_upgrade_table(stdout: &str) -> Vec<Package> {
+    parse_table(stdout)
+        .into_iter()
+        .filter_map(|cells| {
+            let [name, id, version, available, ..] = cells.as_slice() else {
+                return None;
+            };
+            // Footer lines ("3 upgrades available.") fill only the first cell.
+            if id.is_empty() || available.is_empty() {
+                return None;
+            }
+            let mut pkg = Package::new(id.as_str(), available.as_str());
+            pkg.description = Some(name.clone()).filter(|n| !n.is_empty());
+            pkg.installed = true;
+            pkg.extra.current_version = Some(version.clone()).filter(|v| !v.is_empty());
+            Some(pkg)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_upgrade_table() {
+        let out = "\
+   - \r   \\ \r\
+Name                         Id                        Version      Available    Source
+---------------------------------------------------------------------------------------
+Git                          Git.Git                   2.46.0       2.47.1       winget
+Microsoft Edge               Microsoft.Edge            131.0.2903.8 131.0.2903.99 winget
+PowerShell 7.4.5.0-x64       Microsoft.PowerShell      7.4.5.0      7.4.6.0      winget
+3 upgrades available.
+";
+        let pkgs = parse_upgrade_table(out);
+        let got: Vec<(&str, &str, Option<&str>)> = pkgs
+            .iter()
+            .map(|p| (p.name.as_str(), p.version.as_str(), p.extra.current_version.as_deref()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("Git.Git", "2.47.1", Some("2.46.0")),
+                ("Microsoft.Edge", "131.0.2903.99", Some("131.0.2903.8")),
+                ("Microsoft.PowerShell", "7.4.6.0", Some("7.4.5.0")),
+            ]
+        );
+        assert!(parse_upgrade_table("No installed package found matching input criteria.\n").is_empty());
+    }
+
+    #[test]
+    fn parses_json_upgrade_entries() {
+        let json: Value = serde_json::from_str(
+            r#"{"Data":[{"Id":"Git.Git","Name":"Git","Version":"2.46.0","AvailableVersion":"2.47.1"}]}"#,
+        )
+        .unwrap();
+        let pkgs = WingetBackend::parse_packages(&json);
+        assert_eq!(pkgs[0].version, "2.47.1");
+        assert_eq!(pkgs[0].extra.current_version.as_deref(), Some("2.46.0"));
     }
 }
