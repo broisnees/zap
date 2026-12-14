@@ -290,7 +290,7 @@ async fn main() -> Result<()> {
     // Ask for the sudo password once, up front, for operations that will need
     // it — never mid-progress-bar. User-level managers (npm, cargo, pip…) and
     // read-only commands never prompt.
-    let modifies = cli.packages.len() > 0
+    let modifies = !cli.packages.is_empty()
         || matches!(
             cli.command.as_ref(),
             Some(Commands::Install { .. })
@@ -513,7 +513,10 @@ async fn update_packages(
         return Ok(());
     }
 
-    let results = pm.update(&updates).await?;
+    // Upgrading everything: let the manager do its own full upgrade (apt
+    // `upgrade`, pacman `-Syu`, …) rather than a hand-picked list.
+    let targets: &[Package] = if only.is_empty() { &[] } else { &updates };
+    let results = pm.update(targets).await?;
     print_result_summary(&results, "upgraded");
     Ok(())
 }
@@ -569,11 +572,11 @@ async fn update_all(check_only: bool, yes: bool) -> Result<()> {
     }
 
     let mut results = Vec::new();
-    for (id, list) in todo {
+    for (id, _) in todo {
         let Some(pm) = multi.get_backend(&id) else { continue };
         println!();
         println!("{} {}", "━━".magenta(), pm.name().bold());
-        match pm.update(&list).await {
+        match pm.update(&[]).await {
             Ok(mut r) => results.append(&mut r),
             Err(e) => results.push(backend::InstallResult {
                 package: id.clone(),
@@ -773,9 +776,8 @@ fn list_installed_packages(pm: &Arc<dyn PackageManager>) -> Result<()> {
 
     if installed.is_empty() {
         println!(
-            "{} {}",
-            "-->".green(),
-            "No packages recorded by this backend."
+            "{} No packages recorded by this backend.",
+            "-->".green()
         );
     } else {
         for (name, version) in installed {

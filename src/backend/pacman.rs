@@ -44,8 +44,8 @@ impl PacmanBackend {
                     "Licenses" => {
                         license = value.split_whitespace().map(|s| s.to_string()).collect();
                     }
-                    "Depends On" => {
-                        if value != "None" {
+                    "Depends On"
+                        if value != "None" => {
                             depends = value
                                 .split_whitespace()
                                 .map(|s| s.split('>').next().unwrap_or(s))
@@ -54,7 +54,6 @@ impl PacmanBackend {
                                 .map(|s| s.to_string())
                                 .collect();
                         }
-                    }
                     _ => {}
                 }
             }

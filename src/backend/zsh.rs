@@ -78,7 +78,7 @@ impl ZshBackend {
 
     fn get_plugin_path(&self, plugin_name: &str) -> PathBuf {
         // Extract repo name from "owner/repo" format
-        let repo_name = plugin_name.split('/').last().unwrap_or(plugin_name);
+        let repo_name = plugin_name.split('/').next_back().unwrap_or(plugin_name);
         self.plugins_dir.join(repo_name)
     }
 

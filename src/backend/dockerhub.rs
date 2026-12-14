@@ -1,6 +1,5 @@
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use serde::Deserialize;
 use serde_json::Value;
 use std::process::{Command, Stdio};
 
@@ -10,20 +9,6 @@ use super::util::command_exists;
 /// Docker Hub backend for Docker images
 pub struct DockerhubBackend {
     client: reqwest::Client,
-}
-
-#[derive(Debug, Deserialize)]
-struct DockerHubSearchResponse {
-    results: Vec<DockerHubResult>,
-}
-
-#[derive(Debug, Deserialize)]
-struct DockerHubResult {
-    name: String,
-    description: Option<String>,
-    star_count: Option<u32>,
-    is_official: Option<bool>,
-    is_automated: Option<bool>,
 }
 
 impl DockerhubBackend {

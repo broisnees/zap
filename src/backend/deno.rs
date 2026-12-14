@@ -1,6 +1,5 @@
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use serde::Deserialize;
 use serde_json::Value;
 use std::process::{Command, Stdio};
 
@@ -10,19 +9,6 @@ use super::util::command_exists;
 /// Deno package manager backend
 pub struct DenoBackend {
     client: reqwest::Client,
-}
-
-#[derive(Debug, Deserialize)]
-struct DenoRegistryResponse {
-    items: Vec<DenoRegistryItem>,
-}
-
-#[derive(Debug, Deserialize)]
-struct DenoRegistryItem {
-    name: String,
-    description: Option<String>,
-    star_count: Option<u32>,
-    version: Option<String>,
 }
 
 impl DenoBackend {

@@ -93,11 +93,8 @@ impl Package {
         }
     }
 
-    pub fn with_description(mut self, desc: Option<String>) -> Self {
-        self.description = desc;
-        self
-    }
 
+    #[cfg(test)]
     pub fn with_popularity(mut self, pop: f64) -> Self {
         self.popularity = pop;
         self
@@ -167,99 +164,5 @@ pub trait PackageManager: Send + Sync {
 impl fmt::Display for Package {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} {}", self.name, self.version)
-    }
-}
-
-/// Available package manager types
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PackageManagerType {
-    // Native system package managers
-    Apt,
-    Aur,
-    Brew,
-    Winget,
-    Scoop,
-    Choco,
-    Dnf,
-    Pacman,
-    Pkg,
-    Zypper,
-    // Universal package managers
-    Flatpak,
-    Snap,
-    // Language package managers
-    Cargo,
-    Go,
-    Pip,
-    Npm,
-}
-
-impl PackageManagerType {
-    pub fn name(&self) -> &'static str {
-        match self {
-            Self::Apt => "APT",
-            Self::Aur => "AUR",
-            Self::Brew => "Homebrew",
-            Self::Winget => "winget",
-            Self::Scoop => "Scoop",
-            Self::Choco => "Chocolatey",
-            Self::Dnf => "DNF",
-            Self::Pacman => "pacman",
-            Self::Pkg => "pkg",
-            Self::Zypper => "zypper",
-            Self::Flatpak => "Flatpak",
-            Self::Snap => "Snap",
-            Self::Cargo => "Cargo",
-            Self::Go => "Go",
-            Self::Pip => "pip",
-            Self::Npm => "npm",
-        }
-    }
-
-    pub fn id(&self) -> &'static str {
-        match self {
-            Self::Apt => "apt",
-            Self::Aur => "aur",
-            Self::Brew => "brew",
-            Self::Winget => "winget",
-            Self::Scoop => "scoop",
-            Self::Choco => "choco",
-            Self::Dnf => "dnf",
-            Self::Pacman => "pacman",
-            Self::Pkg => "pkg",
-            Self::Zypper => "zypper",
-            Self::Flatpak => "flatpak",
-            Self::Snap => "snap",
-            Self::Cargo => "cargo",
-            Self::Go => "go",
-            Self::Pip => "pip",
-            Self::Npm => "npm",
-        }
-    }
-
-    /// Get all system package manager types
-    pub fn system_managers() -> &'static [Self] {
-        &[
-            Self::Apt,
-            Self::Aur,
-            Self::Brew,
-            Self::Winget,
-            Self::Scoop,
-            Self::Choco,
-            Self::Dnf,
-            Self::Pacman,
-            Self::Pkg,
-            Self::Zypper,
-        ]
-    }
-
-    /// Get all universal package manager types
-    pub fn universal_managers() -> &'static [Self] {
-        &[Self::Flatpak, Self::Snap]
-    }
-
-    /// Get all language package manager types
-    pub fn language_managers() -> &'static [Self] {
-        &[Self::Cargo, Self::Go, Self::Pip, Self::Npm]
     }
 }

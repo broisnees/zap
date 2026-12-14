@@ -24,50 +24,6 @@ pub enum System {
     Unknown(String),
 }
 
-impl System {
-    pub fn package_manager_name(&self) -> &str {
-        match self {
-            System::Arch => "AUR + pacman",
-            System::Debian | System::Ubuntu => "APT",
-            System::Fedora => "DNF",
-            System::OpenSUSE => "zypper",
-            System::FreeBSD => "pkg",
-            System::MacOS => "Homebrew",
-            System::Windows => {
-                if command_exists("winget") {
-                    "winget"
-                } else if command_exists("scoop") {
-                    "Scoop"
-                } else if command_exists("choco") {
-                    "Chocolatey"
-                } else {
-                    "winget/scoop/choco"
-                }
-            }
-            System::Unknown(_) => "Unknown",
-        }
-    }
-
-    pub fn is_linux(&self) -> bool {
-        matches!(
-            self,
-            System::Arch | System::Debian | System::Ubuntu | System::Fedora | System::OpenSUSE
-        )
-    }
-
-    pub fn is_bsd(&self) -> bool {
-        matches!(self, System::FreeBSD)
-    }
-
-    pub fn is_macos(&self) -> bool {
-        matches!(self, System::MacOS)
-    }
-
-    pub fn is_windows(&self) -> bool {
-        matches!(self, System::Windows)
-    }
-}
-
 /// Detect the current operating system and distribution
 pub fn detect_system() -> System {
     // Check for Windows first
@@ -284,7 +240,6 @@ mod tests {
         let system = detect_system();
         // Just ensure it doesn't panic
         println!("Detected system: {:?}", system);
-        println!("Package manager: {}", system.package_manager_name());
     }
 
     #[test]

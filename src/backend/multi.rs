@@ -122,7 +122,7 @@ impl MultiBackend {
                 if id == "aur" {
                     pkgs.retain(|p| p.extra.aur_url_path.is_some());
                 }
-                (!pkgs.is_empty()).then(|| ((name, id), pkgs))
+                (!pkgs.is_empty()).then_some(((name, id), pkgs))
             })
             .collect()
             .await;
@@ -245,10 +245,8 @@ impl MultiBackend {
             })
             .collect();
         let mut out = Vec::new();
-        for h in futures::future::join_all(handles).await {
-            if let Ok(r) = h {
-                out.push(r);
-            }
+        for r in futures::future::join_all(handles).await.into_iter().flatten() {
+            out.push(r);
         }
         spinner.finish_and_clear();
         out

@@ -329,12 +329,7 @@ fn parse_outdated_json(stdout: &str) -> Result<Vec<Package>> {
 }
 
 fn detect_python_command() -> Option<&'static str> {
-    for cmd in ["python3", "python", "py"] {
-        if command_exists(cmd) {
-            return Some(cmd);
-        }
-    }
-    None
+    ["python3", "python", "py"].into_iter().find(|&cmd| command_exists(cmd)).map(|v| v as _)
 }
 
 fn install_pip_with_python() -> Result<()> {

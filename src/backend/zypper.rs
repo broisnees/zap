@@ -96,11 +96,10 @@ impl ZypperBackend {
                         description = value.to_string();
                         in_description = true;
                     }
-                    "URL" => {
-                        if !value.is_empty() {
+                    "URL"
+                        if !value.is_empty() => {
                             url = Some(value.to_string());
                         }
-                    }
                     _ => {}
                 }
             }

@@ -516,11 +516,7 @@ fn extract_keywords(value: &Value) -> Option<Vec<String>> {
         } else {
             Some(keywords)
         }
-    } else if let Some(single) = value.get("keywords").and_then(|v| v.as_str()) {
-        Some(vec![single.to_string()])
-    } else {
-        None
-    }
+    } else { value.get("keywords").and_then(|v| v.as_str()).map(|single| vec![single.to_string()]) }
 }
 
 

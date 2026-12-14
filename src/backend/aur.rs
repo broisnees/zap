@@ -256,7 +256,7 @@ impl AurBackend {
                             }
 
                             in_array = false;
-                            deps.extend(current_deps.drain(..));
+                            deps.append(&mut current_deps);
                         } else {
                             // Multi-line array, continue reading
                             let deps_str = rest;
@@ -309,7 +309,7 @@ impl AurBackend {
                 let line = line.trim();
                 if line == ")" {
                     in_array = false;
-                    deps.extend(current_deps.drain(..));
+                    deps.append(&mut current_deps);
                 } else {
                     // Parse quoted strings from this line
                     let mut current = String::new();
@@ -364,7 +364,7 @@ impl AurBackend {
                 dep.split_whitespace()
                     .next()
                     .unwrap_or(dep)
-                    .split(|c: char| c == '>' || c == '<' || c == '=')
+                    .split(['>', '<', '='])
                     .next()
                     .unwrap_or(dep)
                     .to_string()

@@ -29,7 +29,7 @@ impl PkgBackend {
             // Format: "name-version    Description here"
             // or with -o: "origin: name-version Description"
             let parts: Vec<&str> = line.splitn(2, char::is_whitespace).collect();
-            if parts.len() >= 1 {
+            if !parts.is_empty() {
                 let name_version = parts[0].trim();
                 let description = parts.get(1).map(|s| s.trim().to_string());
 

@@ -91,11 +91,10 @@ impl FlatpakBackend {
                             description = value.to_string();
                         }
                     }
-                    "Homepage" => {
-                        if !value.is_empty() {
+                    "Homepage"
+                        if !value.is_empty() => {
                             url = Some(value.to_string());
                         }
-                    }
                     _ => {}
                 }
             }

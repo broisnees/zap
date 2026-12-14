@@ -39,7 +39,8 @@ sha2 = "0.10"
 tar = "0.4"
 flate2 = "1.0"
 
-# Password handling
+[target.'cfg(unix)'.dependencies]
+# sudo password handling
 rpassword = "7.3"
 libc = "0.2"
 

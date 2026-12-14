@@ -9,7 +9,7 @@
 use anyhow::{bail, Context, Result};
 use futures::StreamExt;
 use indicatif::{ProgressBar, ProgressStyle};
-use sha2::{Digest, Sha256, Sha512};
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,31 +19,16 @@ use tokio::io::AsyncWriteExt;
 /// `ZAP_PARALLEL_DOWNLOADS` (1 effectively disables parallelism).
 pub const DEFAULT_CONCURRENCY: usize = 8;
 
-/// Expected digest of a download.
+/// Expected digest of a download (lowercase hex).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Checksum {
     Sha256(String),
-    Sha512(String),
 }
 
-impl Checksum {
-    /// Parse apt-style `SHA256:abcd…` / `SHA512:…`. Unknown or weak algorithms
-    /// (MD5, SHA1) yield `None` — the caller's tool verifies those itself.
-    pub fn parse_prefixed(s: &str) -> Option<Self> {
-        let (algo, hex) = s.split_once(':')?;
-        let hex = hex.trim().to_ascii_lowercase();
-        match algo.to_ascii_uppercase().as_str() {
-            "SHA256" => Some(Self::Sha256(hex)),
-            "SHA512" => Some(Self::Sha512(hex)),
-            _ => None,
-        }
-    }
-}
 
 enum Hasher {
     None,
     Sha256(Sha256),
-    Sha512(Sha512),
 }
 
 impl Hasher {
@@ -51,21 +36,18 @@ impl Hasher {
         match c {
             None => Self::None,
             Some(Checksum::Sha256(_)) => Self::Sha256(Sha256::new()),
-            Some(Checksum::Sha512(_)) => Self::Sha512(Sha512::new()),
         }
     }
     fn update(&mut self, data: &[u8]) {
         match self {
             Self::None => {}
             Self::Sha256(h) => h.update(data),
-            Self::Sha512(h) => h.update(data),
         }
     }
     fn finish_hex(self) -> Option<String> {
         match self {
             Self::None => None,
             Self::Sha256(h) => Some(hex(&h.finalize())),
-            Self::Sha512(h) => Some(hex(&h.finalize())),
         }
     }
 }
@@ -76,23 +58,6 @@ fn hex(bytes: &[u8]) -> String {
         let _ = write!(s, "{b:02x}");
         s
     })
-}
-
-/// SHA-256 of a file on disk, as lowercase hex.
-pub fn sha256_file(path: &Path) -> Result<String> {
-    use std::io::Read;
-    let mut file = std::fs::File::open(path)
-        .with_context(|| format!("Failed to open {}", path.display()))?;
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 64 * 1024];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(hex(&hasher.finalize()))
 }
 
 /// One file to fetch.
@@ -160,7 +125,7 @@ pub async fn download_all(
         async move {
             let result = fetch_with_retry(&client, &item, &bar).await;
             if result.is_ok() {
-                bar.set_message(format!("{}", file_name(&item.dest)));
+                bar.set_message(file_name(&item.dest).to_string());
             }
             (idx, DownloadOutcome { item, result })
         }
@@ -283,9 +248,7 @@ async fn fetch_once(
             }
         }
         if let Some(expected) = &item.checksum {
-            let want = match expected {
-                Checksum::Sha256(h) | Checksum::Sha512(h) => h,
-            };
+            let Checksum::Sha256(want) = expected;
             let got = hasher.finish_hex().unwrap_or_default();
             if &got != want {
                 bail!("checksum mismatch for {}", file_name(&item.dest));
@@ -315,29 +278,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_prefixed_checksums() {
+    fn hex_encodes_digests() {
+        let mut h = Hasher::for_checksum(Some(&Checksum::Sha256(String::new())));
+        h.update(b"abc");
         assert_eq!(
-            Checksum::parse_prefixed("SHA256:ABCD"),
-            Some(Checksum::Sha256("abcd".into()))
+            h.finish_hex().as_deref(),
+            Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
         );
-        assert_eq!(
-            Checksum::parse_prefixed("SHA512:ff"),
-            Some(Checksum::Sha512("ff".into()))
-        );
-        assert_eq!(Checksum::parse_prefixed("MD5Sum:abcd"), None);
-        assert_eq!(Checksum::parse_prefixed("nonsense"), None);
     }
 
     #[test]
-    fn hashes_files() {
-        let dir = std::env::temp_dir().join(format!("zap-hash-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let f = dir.join("x");
-        std::fs::write(&f, b"abc").unwrap();
-        assert_eq!(
-            sha256_file(&f).unwrap(),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-        std::fs::remove_dir_all(&dir).ok();
+    fn part_files_sit_next_to_destination() {
+        assert_eq!(part_path(Path::new("/a/b/x.deb")), PathBuf::from("/a/b/x.deb.part"));
     }
 }

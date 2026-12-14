@@ -186,54 +186,6 @@ pub fn run_sudo_output(args: &[&str]) -> Result<Output> {
     Ok(output)
 }
 
-#[cfg(unix)]
-/// Run a command with sudo, piping from a specific directory (for makepkg, etc.)
-pub fn run_sudo_in_dir(args: &[&str], dir: &std::path::Path) -> Result<ExitStatus> {
-    ensure_password()?;
-
-    if !needs_sudo() {
-        let status = Command::new(args[0])
-            .args(&args[1..])
-            .current_dir(dir)
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .status()
-            .context("Failed to run command")?;
-        return Ok(status);
-    }
-
-    let password = get_password();
-
-    if password.map(|p| p.is_empty()).unwrap_or(false) {
-        let status = Command::new("sudo")
-            .args(args)
-            .current_dir(dir)
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .status()
-            .context("Failed to run sudo command")?;
-        return Ok(status);
-    }
-
-    let mut child = Command::new("sudo")
-        .arg("-S")
-        .args(args)
-        .current_dir(dir)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .context("Failed to spawn sudo command")?;
-
-    if let (Some(mut stdin), Some(password)) = (child.stdin.take(), password) {
-        let _ = writeln!(stdin, "{}", password);
-    }
-
-    let status = child.wait().context("Failed to wait for sudo command")?;
-    Ok(status)
-}
 
 #[cfg(not(unix))]
 use anyhow::{bail, Result};
@@ -260,7 +212,3 @@ pub fn run_sudo_output(_args: &[&str]) -> Result<Output> {
     bail!("sudo is not supported on this platform");
 }
 
-#[cfg(not(unix))]
-pub fn run_sudo_in_dir(_args: &[&str], _dir: &std::path::Path) -> Result<ExitStatus> {
-    bail!("sudo is not supported on this platform");
-}

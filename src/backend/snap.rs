@@ -94,11 +94,10 @@ impl SnapBackend {
                         }
                     }
                     "publisher" => maintainer = Some(value.to_string()),
-                    "store-url" | "contact" => {
-                        if url.is_none() && !value.is_empty() {
+                    "store-url" | "contact"
+                        if url.is_none() && !value.is_empty() => {
                             url = Some(value.to_string());
                         }
-                    }
                     _ => {}
                 }
             }
