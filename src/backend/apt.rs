@@ -13,6 +13,8 @@ use crate::download::{self, Checksum, DownloadItem};
 /// Results shown per search; versions are looked up for these only.
 const MAX_RESULTS: usize = 40;
 const ARCHIVES_DIR: &str = "/var/cache/apt/archives";
+/// How long a successful `apt-get update` by zap counts as fresh.
+const LISTS_FRESH_FOR: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 /// APT package manager backend for Debian/Ubuntu
 pub struct AptBackend;
@@ -218,11 +220,31 @@ impl AptBackend {
             .unwrap_or(false)
     }
 
+    /// `apt-get update`, unless zap ran it successfully in the last few
+    /// minutes (`zap outdated` then `zap update` shouldn't sync twice: it's
+    /// most of the wait). `ZAP_APT_REFRESH=1` forces a refresh.
     fn refresh_lists(&self) {
+        let stamp = staging_dir().ok().map(|d| d.join("lists-refreshed"));
+        let fresh = stamp.as_ref().and_then(|s| std::fs::metadata(s).ok()?.modified().ok()?.elapsed().ok());
+        if std::env::var_os("ZAP_APT_REFRESH").is_none() {
+            if let Some(age) = fresh.filter(|a| *a < LISTS_FRESH_FOR) {
+                println!(
+                    "{} package lists refreshed {}s ago",
+                    "·".bright_black(),
+                    age.as_secs()
+                );
+                return;
+            }
+        }
         print!("{} refreshing package lists… ", "→".magenta().bold());
         let _ = std::io::Write::flush(&mut std::io::stdout());
         match sudo::run_sudo_output(&["apt-get", "update", "-qq"]) {
-            Ok(o) if o.status.success() => println!("{}", "done".green()),
+            Ok(o) if o.status.success() => {
+                if let Some(s) = &stamp {
+                    let _ = std::fs::write(s, b"");
+                }
+                println!("{}", "done".green())
+            }
             Ok(o) => {
                 println!("{}", "failed".red());
                 let err = String::from_utf8_lossy(&o.stderr);

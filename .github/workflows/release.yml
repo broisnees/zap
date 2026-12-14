@@ -24,11 +24,10 @@ jobs:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
             archive: tar.gz
-          # TLS is rustls (no OpenSSL), so ARM64 Linux cross-compiles cleanly.
+          # Native ARM runner (free for public repos): no cross toolchain.
           - target: aarch64-unknown-linux-gnu
-            os: ubuntu-latest
+            os: ubuntu-24.04-arm
             archive: tar.gz
-            cross: true
           - target: x86_64-apple-darwin
             os: macos-latest
             archive: tar.gz
@@ -50,13 +49,7 @@ jobs:
 
       - name: Build
         shell: bash
-        run: |
-          if [ "${{ matrix.cross }}" = "true" ]; then
-            cargo install cross --locked --git https://github.com/cross-rs/cross
-            cross build --release --locked --target ${{ matrix.target }}
-          else
-            cargo build --release --locked --target ${{ matrix.target }}
-          fi
+        run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Package (Linux/macOS)
         if: runner.os != 'Windows'

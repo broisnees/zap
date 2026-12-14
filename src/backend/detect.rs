@@ -41,16 +41,6 @@ pub fn detect_system() -> System {
         return System::FreeBSD;
     }
 
-    // On Unix-like systems, check uname first for BSD
-    if let Ok(output) = Command::new("uname").arg("-s").output() {
-        let os = String::from_utf8_lossy(&output.stdout)
-            .trim()
-            .to_lowercase();
-        if os.contains("freebsd") {
-            return System::FreeBSD;
-        }
-    }
-
     // On Linux, check /etc/os-release
     if let Ok(os_release) = std::fs::read_to_string("/etc/os-release") {
         let os_release_lower = os_release.to_lowercase();
