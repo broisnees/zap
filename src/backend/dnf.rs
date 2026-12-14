@@ -3,6 +3,7 @@ use async_trait::async_trait;
 use std::process::{Command, Stdio};
 
 use super::sudo;
+use super::util::command_exists;
 use super::{InstallResult, Package, PackageExtra, PackageManager};
 
 /// DNF package manager backend for Fedora/RHEL
@@ -353,10 +354,3 @@ impl PackageManager for DnfBackend {
     }
 }
 
-fn command_exists(cmd: &str) -> bool {
-    Command::new("which")
-        .arg(cmd)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}

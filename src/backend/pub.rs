@@ -5,6 +5,7 @@ use serde_json::Value;
 use std::process::{Command, Stdio};
 
 use super::{InstallResult, Package, PackageExtra, PackageManager};
+use super::util::command_exists;
 
 /// Pub package manager backend for Dart packages
 pub struct PubBackend {
@@ -203,23 +204,4 @@ impl PackageManager for PubBackend {
     }
 }
 
-fn command_exists(cmd: &str) -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        Command::new("where")
-            .arg(cmd)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    {
-        Command::new("which")
-            .arg(cmd)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-    }
-}
 

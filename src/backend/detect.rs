@@ -1,3 +1,4 @@
+use super::util::command_exists;
 use std::process::Command;
 
 /// Detected system/distro information
@@ -213,7 +214,8 @@ pub fn detect_available_package_managers() -> Vec<&'static str> {
     if command_exists("pacman") {
         managers.push("pacman");
     }
-    if command_exists("yay") || command_exists("paru") {
+    // zap builds AUR packages itself with makepkg; yay/paru are not required.
+    if command_exists("makepkg") {
         managers.push("aur");
     }
     if command_exists("apt") || command_exists("apt-get") {
@@ -272,25 +274,6 @@ pub fn detect_available_package_managers() -> Vec<&'static str> {
     managers
 }
 
-fn command_exists(cmd: &str) -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        Command::new("where")
-            .arg(cmd)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    {
-        Command::new("which")
-            .arg(cmd)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-    }
-}
 
 #[cfg(test)]
 mod tests {

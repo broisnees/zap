@@ -5,6 +5,7 @@ use serde_json::Value;
 use std::process::{Command, Stdio};
 
 use super::{InstallResult, Package, PackageExtra, PackageManager};
+use super::util::command_exists;
 
 /// Docker Hub backend for Docker images
 pub struct DockerhubBackend {
@@ -281,23 +282,4 @@ impl DockerhubBackend {
     }
 }
 
-fn command_exists(cmd: &str) -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        Command::new("where")
-            .arg(cmd)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    {
-        Command::new("which")
-            .arg(cmd)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-    }
-}
 

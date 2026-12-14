@@ -3,6 +3,7 @@ use async_trait::async_trait;
 use std::process::{Command, Stdio};
 
 use super::{InstallResult, Package, PackageExtra, PackageManager};
+use super::util::command_exists;
 
 /// Flatpak package manager backend
 pub struct FlatpakBackend;
@@ -303,10 +304,3 @@ impl PackageManager for FlatpakBackend {
     }
 }
 
-fn command_exists(cmd: &str) -> bool {
-    Command::new("which")
-        .arg(cmd)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}

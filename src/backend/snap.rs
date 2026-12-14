@@ -3,6 +3,7 @@ use async_trait::async_trait;
 use std::process::{Command, Stdio};
 
 use super::{InstallResult, Package, PackageExtra, PackageManager};
+use super::util::command_exists;
 
 /// Snap package manager backend
 pub struct SnapBackend;
@@ -321,10 +322,3 @@ impl PackageManager for SnapBackend {
     }
 }
 
-fn command_exists(cmd: &str) -> bool {
-    Command::new("which")
-        .arg(cmd)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}

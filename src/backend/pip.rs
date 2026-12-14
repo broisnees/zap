@@ -3,6 +3,7 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use std::process::{Command, Stdio};
 
+use super::util::command_exists;
 use super::{
     bootstrap::{ensure_tool, BootstrapTarget},
     InstallResult, Package, PackageExtra, PackageManager,
@@ -344,25 +345,6 @@ impl PackageManager for PipBackend {
     }
 }
 
-fn command_exists(cmd: &str) -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        Command::new("where")
-            .arg(cmd)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    {
-        Command::new("which")
-            .arg(cmd)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-    }
-}
 
 fn detect_python_command() -> Option<&'static str> {
     for cmd in ["python3", "python", "py"] {

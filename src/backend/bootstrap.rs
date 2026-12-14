@@ -6,6 +6,7 @@ use anyhow::{Context, Result};
 
 #[cfg(not(target_os = "windows"))]
 use super::sudo;
+use super::util::command_exists;
 
 static AUTO_APPROVE: AtomicBool = AtomicBool::new(false);
 
@@ -297,22 +298,3 @@ fn run_sudo_cmd(_args: &[&str]) -> Result<()> {
     anyhow::bail!("run_sudo_cmd should not be called on Windows");
 }
 
-fn command_exists(cmd: &str) -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        Command::new("where")
-            .arg(cmd)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    {
-        Command::new("which")
-            .arg(cmd)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-    }
-}

@@ -4,6 +4,7 @@ use serde_json::Value;
 use std::process::{Command, Stdio};
 
 use super::{InstallResult, Package, PackageExtra, PackageManager};
+use super::util::command_exists;
 
 /// Homebrew backend for macOS / Linuxbrew.
 ///
@@ -345,10 +346,3 @@ fn parse_cask(v: &Value) -> Option<Package> {
     })
 }
 
-fn command_exists(cmd: &str) -> bool {
-    Command::new("which")
-        .arg(cmd)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}

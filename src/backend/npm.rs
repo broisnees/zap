@@ -7,6 +7,7 @@ use std::process::{Command, Stdio};
 use tokio::sync::OnceCell;
 
 use super::{InstallResult, Package, PackageExtra, PackageManager};
+use super::util::command_exists;
 
 /// npm package manager backend for JavaScript/TypeScript packages
 pub struct NpmBackend {
@@ -478,22 +479,3 @@ fn extract_keywords(value: &Value) -> Option<Vec<String>> {
     }
 }
 
-fn command_exists(cmd: &str) -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        Command::new("where")
-            .arg(cmd)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    {
-        Command::new("which")
-            .arg(cmd)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-    }
-}

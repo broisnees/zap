@@ -4,6 +4,7 @@ use serde::Deserialize;
 use std::process::{Command, Stdio};
 
 use super::{InstallResult, Package, PackageExtra, PackageManager};
+use super::util::command_exists;
 
 /// Go package manager backend (go install)
 pub struct GoBackend {
@@ -256,10 +257,3 @@ impl PackageManager for GoBackend {
     }
 }
 
-fn command_exists(cmd: &str) -> bool {
-    Command::new("which")
-        .arg(cmd)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}

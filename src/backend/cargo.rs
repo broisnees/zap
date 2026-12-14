@@ -4,6 +4,7 @@ use serde::Deserialize;
 use std::process::{Command, Stdio};
 
 use super::{InstallResult, Package, PackageExtra, PackageManager};
+use super::util::command_exists;
 
 const CRATES_IO_API: &str = "https://crates.io/api/v1";
 
@@ -330,13 +331,6 @@ impl PackageManager for CargoBackend {
     }
 }
 
-fn command_exists(cmd: &str) -> bool {
-    Command::new("which")
-        .arg(cmd)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}
 
 fn urlencoded(s: &str) -> String {
     s.chars()
