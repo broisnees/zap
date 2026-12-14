@@ -3,8 +3,11 @@ use async_trait::async_trait;
 use serde_json::Value;
 use std::process::{Command, Stdio};
 
+use super::util::{self, command_exists};
 use super::{InstallResult, Package, PackageExtra, PackageManager};
-use super::util::command_exists;
+
+/// Parallel bottle downloads on brew >= 4.6; older versions ignore it.
+const DOWNLOAD_CONCURRENCY: (&str, &str) = ("HOMEBREW_DOWNLOAD_CONCURRENCY", "auto");
 
 /// Homebrew backend for macOS / Linuxbrew.
 ///
@@ -122,7 +125,8 @@ impl PackageManager for BrewBackend {
             );
 
             let mut cmd = Command::new("brew");
-            cmd.arg("install");
+            cmd.env(DOWNLOAD_CONCURRENCY.0, DOWNLOAD_CONCURRENCY.1)
+                .arg("install");
             if is_cask {
                 cmd.arg("--cask");
             }
@@ -189,6 +193,7 @@ impl PackageManager for BrewBackend {
         args.extend(packages.iter().map(|p| p.name.clone()));
 
         let status = Command::new("brew")
+            .env(DOWNLOAD_CONCURRENCY.0, DOWNLOAD_CONCURRENCY.1)
             .args(&args)
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
@@ -225,33 +230,77 @@ impl PackageManager for BrewBackend {
         .context("brew outdated task panicked")?
         .context("Failed to check for updates")?;
 
-        if !output.status.success() {
+        // `brew outdated` exits 1 when something is outdated; judge by stdout.
+        if output.stdout.is_empty() && !output.status.success() {
+            anyhow::bail!(
+                "brew outdated failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+
+        // The listing already has installed and current versions: no
+        // follow-up `brew info` needed.
+        Ok(parse_outdated(&output.stdout))
+    }
+
+    async fn remove(&self, packages: &[String]) -> Result<Vec<InstallResult>> {
+        if packages.is_empty() {
             return Ok(vec![]);
         }
 
-        let value: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
-        let mut names = Vec::new();
-        for section in ["formulae", "casks"] {
-            if let Some(arr) = value.get(section).and_then(Value::as_array) {
-                for item in arr {
-                    if let Some(name) = item
-                        .get("name")
-                        .or_else(|| item.get("token"))
-                        .and_then(Value::as_str)
-                    {
-                        names.push(name.to_string());
-                    }
-                }
-            }
-        }
+        // `brew uninstall` handles formulae and casks alike.
+        let mut args = vec!["uninstall"];
+        args.extend(packages.iter().map(String::as_str));
 
-        let mut updates = Self::brew_info(&names).await?;
-        for pkg in &mut updates {
-            pkg.installed = true;
-            pkg.extra.out_of_date = Some(1);
-        }
-        Ok(updates)
+        let status = util::run_inherit("brew", &args).context("Failed to run brew uninstall")?;
+        Ok(util::batch_results(packages, &status, "brew uninstall"))
     }
+}
+
+/// Parse `brew outdated --json=v2`:
+/// `{"formulae": [{name, installed_versions, current_version}], "casks": [...]}`.
+fn parse_outdated(stdout: &[u8]) -> Vec<Package> {
+    let value: Value = serde_json::from_slice(stdout).unwrap_or(Value::Null);
+    let mut updates = Vec::new();
+
+    for (section, is_cask) in [("formulae", false), ("casks", true)] {
+        let Some(items) = value.get(section).and_then(Value::as_array) else {
+            continue;
+        };
+        for item in items {
+            let Some(name) = item
+                .get("name")
+                .or_else(|| item.get("token"))
+                .and_then(Value::as_str)
+            else {
+                continue;
+            };
+            let latest = item
+                .get("current_version")
+                .and_then(Value::as_str)
+                .unwrap_or("latest");
+            // The newest installed keg is the one in use.
+            let installed = item
+                .get("installed_versions")
+                .and_then(Value::as_array)
+                .and_then(|versions| {
+                    versions
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .max_by(|a, b| util::version_cmp(a, b))
+                })
+                .map(str::to_string);
+
+            let mut pkg = Package::new(name, latest);
+            pkg.installed = true;
+            pkg.extra.current_version = installed;
+            pkg.extra.out_of_date = Some(1);
+            pkg.extra.brew_cask = Some(is_cask);
+            updates.push(pkg);
+        }
+    }
+
+    updates
 }
 
 /// Parse one entry from the `formulae` array of `brew info --json=v2`.
@@ -346,3 +395,60 @@ fn parse_cask(v: &Value) -> Option<Package> {
     })
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_outdated_json() {
+        let out = br#"{
+  "formulae": [
+    {
+      "name": "git",
+      "installed_versions": ["2.46.0", "2.47.0"],
+      "current_version": "2.47.1",
+      "pinned": false,
+      "pinned_version": null
+    },
+    {
+      "name": "openssl@3",
+      "installed_versions": ["3.4.0"],
+      "current_version": "3.4.0_1",
+      "pinned": false,
+      "pinned_version": null
+    }
+  ],
+  "casks": [
+    {
+      "name": "firefox",
+      "installed_versions": ["132.0.2"],
+      "current_version": "133.0.3"
+    }
+  ]
+}"#;
+        let pkgs = parse_outdated(out);
+        let got: Vec<(&str, &str, Option<&str>, Option<bool>)> = pkgs
+            .iter()
+            .map(|p| {
+                (
+                    p.name.as_str(),
+                    p.version.as_str(),
+                    p.extra.current_version.as_deref(),
+                    p.extra.brew_cask,
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("git", "2.47.1", Some("2.47.0"), Some(false)),
+                ("openssl@3", "3.4.0_1", Some("3.4.0"), Some(false)),
+                ("firefox", "133.0.3", Some("132.0.2"), Some(true)),
+            ]
+        );
+        assert!(pkgs.iter().all(|p| p.installed));
+        assert!(parse_outdated(br#"{"formulae":[],"casks":[]}"#).is_empty());
+        assert!(parse_outdated(b"").is_empty());
+    }
+}

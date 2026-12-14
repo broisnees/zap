@@ -6,8 +6,8 @@ use std::collections::HashSet;
 use std::process::{Command, Stdio};
 use tokio::sync::OnceCell;
 
+use super::util::{self, command_exists};
 use super::{InstallResult, Package, PackageExtra, PackageManager};
-use super::util::command_exists;
 
 /// npm package manager backend for JavaScript/TypeScript packages
 pub struct NpmBackend {
@@ -385,70 +385,114 @@ impl PackageManager for NpmBackend {
     }
 
     async fn check_updates(&self) -> Result<Vec<Package>> {
+        // `npm outdated` exits 1 when something is outdated; judge by stdout.
         let output = Command::new(Self::npm_command())
             .args(["outdated", "-g", "--json"])
             .output()
             .context("Failed to run npm outdated")?;
 
         let stdout = String::from_utf8_lossy(&output.stdout);
-        let trimmed = stdout.trim();
-        if trimmed.is_empty() || trimmed == "{}" || trimmed == "null" {
-            return Ok(vec![]);
+        if stdout.trim().is_empty() && !output.status.success() {
+            anyhow::bail!(
+                "npm outdated failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
         }
-
-        let value: Value = serde_json::from_str(trimmed).unwrap_or(Value::Null);
-        let mut updates = Vec::new();
-
-        if let Some(map) = value.as_object() {
-            for name in map.keys() {
-                if let Some(mut pkg) = self.fetch_package(name).await? {
-                    pkg.extra.out_of_date = Some(1);
-                    updates.push(pkg);
-                }
-            }
-        }
-
-        Ok(updates)
+        parse_outdated_json(&stdout)
     }
 
     async fn update(&self, packages: &[Package]) -> Result<Vec<InstallResult>> {
-        let mut results = Vec::new();
-
         if packages.is_empty() {
             println!("--> Updating all global npm packages...");
             let status = Self::run_npm(&["update", "-g"])?;
-            results.push(InstallResult {
-                package: "all".to_string(),
-                success: status.success(),
-                message: if status.success() {
-                    None
-                } else {
-                    Some("npm update failed".to_string())
-                },
-            });
-        } else {
-            let pkg_names: Vec<&str> = packages.iter().map(|p| p.name.as_str()).collect();
-            let mut args = vec!["update", "-g"];
-            args.extend(pkg_names.iter().copied());
-
-            let status = Self::run_npm(&args)?;
-            let success = status.success();
-
-            for pkg in packages {
-                results.push(InstallResult {
-                    package: pkg.name.clone(),
-                    success,
-                    message: if success {
-                        None
-                    } else {
-                        Some("npm update failed".to_string())
-                    },
-                });
-            }
+            return Ok(util::batch_results(&["all"], &status, "npm update"));
         }
 
+        // `npm update -g foo` stays within the installed semver range;
+        // `install -g foo@latest` moves to the newest release, in place.
+        let specs: Vec<String> = packages
+            .iter()
+            .map(|p| format!("{}@latest", p.name))
+            .collect();
+        let mut args = vec!["install", "-g"];
+        args.extend(specs.iter().map(String::as_str));
+
+        let status = Self::run_npm(&args)?;
+        let names: Vec<&str> = packages.iter().map(|p| p.name.as_str()).collect();
+        Ok(util::batch_results(&names, &status, "npm install -g"))
+    }
+
+    async fn remove(&self, packages: &[String]) -> Result<Vec<InstallResult>> {
+        if packages.is_empty() {
+            return Ok(vec![]);
+        }
+
+        // `install` adds to the local project when there is a package.json;
+        // mirror that: names the project depends on are removed locally,
+        // everything else globally.
+        let package_json: Value = std::fs::read_to_string("package.json")
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or(Value::Null);
+        let local_deps: HashSet<&str> = ["dependencies", "devDependencies", "optionalDependencies"]
+            .iter()
+            .filter_map(|key| package_json.get(key).and_then(Value::as_object))
+            .flat_map(|deps| deps.keys().map(String::as_str))
+            .collect();
+        let (local, global): (Vec<&String>, Vec<&String>) =
+            packages.iter().partition(|name| local_deps.contains(name.as_str()));
+
+        let mut results = Vec::new();
+        for (names, global_flag) in [(local, false), (global, true)] {
+            if names.is_empty() {
+                continue;
+            }
+            let mut args = vec!["uninstall"];
+            if global_flag {
+                args.push("-g");
+            }
+            args.extend(names.iter().map(|n| n.as_str()));
+            let status = Self::run_npm(&args)?;
+            results.extend(util::batch_results(&names, &status, "npm uninstall"));
+        }
         Ok(results)
     }
+}
+
+/// Parse `npm outdated -g --json`: `{name: {current, wanted, latest, ...}}`.
+fn parse_outdated_json(stdout: &str) -> Result<Vec<Package>> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() || trimmed == "null" {
+        return Ok(vec![]);
+    }
+    let value: Value =
+        serde_json::from_str(trimmed).context("Failed to parse npm outdated JSON")?;
+    let Some(map) = value.as_object() else {
+        return Ok(vec![]);
+    };
+
+    let field = |info: &Value, key: &str| {
+        info.get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+
+    let mut updates: Vec<Package> = map
+        .iter()
+        .filter_map(|(name, info)| {
+            // Several installs of one name come back as an array.
+            let info = info.as_array().and_then(|a| a.first()).unwrap_or(info);
+            let latest = field(info, "latest").or_else(|| field(info, "wanted"))?;
+            let mut pkg = Package::new(name.clone(), latest);
+            pkg.installed = true;
+            pkg.extra.current_version = field(info, "current");
+            pkg.extra.out_of_date = Some(1);
+            Some(pkg)
+        })
+        .collect();
+    updates.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(updates)
 }
 
 fn extract_dependencies(value: &Value, version: &str) -> Vec<String> {
@@ -479,3 +523,43 @@ fn extract_keywords(value: &Value) -> Option<Vec<String>> {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_outdated_json() {
+        let out = r#"{
+  "npm": {
+    "current": "11.21.3",
+    "wanted": "12.2.3",
+    "latest": "12.2.3",
+    "dependent": "global",
+    "location": "/usr/lib/node_modules/npm"
+  },
+  "typescript": {
+    "current": "5.6.3",
+    "wanted": "5.7.2",
+    "latest": "5.7.2",
+    "dependent": "global",
+    "location": "/usr/lib/node_modules/typescript"
+  }
+}"#;
+        let pkgs = parse_outdated_json(out).unwrap();
+        let got: Vec<(&str, &str, Option<&str>)> = pkgs
+            .iter()
+            .map(|p| (p.name.as_str(), p.version.as_str(), p.extra.current_version.as_deref()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("npm", "12.2.3", Some("11.21.3")),
+                ("typescript", "5.7.2", Some("5.6.3")),
+            ]
+        );
+        assert!(pkgs.iter().all(|p| p.installed));
+        assert!(parse_outdated_json("{}").unwrap().is_empty());
+        assert!(parse_outdated_json("").unwrap().is_empty());
+    }
+}

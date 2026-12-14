@@ -1,6 +1,5 @@
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use serde::Deserialize;
 use std::process::{Command, Stdio};
 
 use super::{InstallResult, Package, PackageExtra, PackageManager};
@@ -9,21 +8,6 @@ use super::util::command_exists;
 /// Go package manager backend (go install)
 pub struct GoBackend {
     client: reqwest::Client,
-}
-
-#[derive(Debug, Deserialize)]
-struct PkgGoDevResponse {
-    results: Vec<PkgGoDevResult>,
-}
-
-#[derive(Debug, Deserialize)]
-struct PkgGoDevResult {
-    #[serde(rename = "Path")]
-    path: String,
-    #[serde(rename = "Version")]
-    version: Option<String>,
-    #[serde(rename = "Synopsis")]
-    synopsis: Option<String>,
 }
 
 impl GoBackend {

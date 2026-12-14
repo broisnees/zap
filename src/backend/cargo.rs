@@ -1,10 +1,15 @@
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use futures::stream::{self, StreamExt};
 use serde::Deserialize;
+use std::collections::HashSet;
 use std::process::{Command, Stdio};
 
+use super::util::{self, command_exists};
 use super::{InstallResult, Package, PackageExtra, PackageManager};
-use super::util::command_exists;
+
+/// crates.io requests in flight at once while checking for updates.
+const UPDATE_CHECK_CONCURRENCY: usize = 8;
 
 const CRATES_IO_API: &str = "https://crates.io/api/v1";
 
@@ -31,6 +36,8 @@ struct CrateInfo {
     max_version: String,
     #[serde(default)]
     newest_version: String,
+    #[serde(default)]
+    max_stable_version: Option<String>,
     description: Option<String>,
     homepage: Option<String>,
     repository: Option<String>,
@@ -133,9 +140,15 @@ impl PackageManager for CargoBackend {
             })
             .collect();
 
-        // Check which are installed
+        // One `cargo install --list` for the installed set (was one per result).
+        let installed: HashSet<String> = self
+            .list_installed()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
         for pkg in &mut packages {
-            pkg.installed = self.is_installed(&pkg.name).unwrap_or(false);
+            pkg.installed = installed.contains(&pkg.name);
         }
 
         // Sort by popularity
@@ -238,99 +251,138 @@ impl PackageManager for CargoBackend {
             return Ok(vec![]);
         }
 
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let mut packages = vec![];
-
-        for line in stdout.lines() {
-            // Format: "crate_name v1.0.0:" or "    binary_name"
-            if !line.starts_with(' ') && line.contains(' ') {
-                let parts: Vec<_> = line.split_whitespace().collect();
-                if parts.len() >= 2 {
-                    let name = parts[0].to_string();
-                    let version = parts[1]
-                        .trim_start_matches('v')
-                        .trim_end_matches(':')
-                        .to_string();
-                    packages.push((name, version));
-                }
-            }
-        }
-
-        Ok(packages)
+        Ok(parse_install_list(&String::from_utf8_lossy(&output.stdout))
+            .into_iter()
+            .map(|c| (c.name, c.version))
+            .collect())
     }
 
     async fn check_updates(&self) -> Result<Vec<Package>> {
-        let installed = self.list_installed()?;
-        let mut updates = vec![];
-
-        for (name, installed_version) in installed {
-            if let Ok(info_results) = self.info(&[&name]).await {
-                if let Some(pkg) = info_results.into_iter().next() {
-                    if pkg.version != installed_version {
-                        updates.push(pkg);
-                    }
-                }
-            }
+        let output = Command::new("cargo")
+            .args(["install", "--list"])
+            .output()
+            .context("Failed to run cargo install --list")?;
+        if !output.status.success() {
+            return Ok(vec![]);
         }
 
+        // Only registry installs can be compared against crates.io; git and
+        // path installs (`name v1.0.0 (/path):`) may not even be the same crate.
+        let installed: Vec<InstalledCrate> =
+            parse_install_list(&String::from_utf8_lossy(&output.stdout))
+                .into_iter()
+                .filter(|c| c.from_registry)
+                .collect();
+
+        // Fetch latest versions concurrently (was one request at a time, plus
+        // a `cargo install --list` per crate).
+        let mut updates: Vec<Package> = stream::iter(installed)
+            .map(|krate| async move {
+                let latest = self.latest_version(&krate.name).await?;
+                util::is_newer(&latest, &krate.version).then(|| {
+                    let mut pkg = Package::new(krate.name, latest);
+                    pkg.installed = true;
+                    pkg.extra.current_version = Some(krate.version);
+                    pkg
+                })
+            })
+            .buffer_unordered(UPDATE_CHECK_CONCURRENCY)
+            .filter_map(|pkg| async move { pkg })
+            .collect()
+            .await;
+
+        updates.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(updates)
     }
 
     async fn update(&self, packages: &[Package]) -> Result<Vec<InstallResult>> {
-        let mut results = vec![];
-
-        if packages.is_empty() {
-            // Update all installed crates
+        let names: Vec<String> = if packages.is_empty() {
             println!("--> Checking for cargo updates...");
-            let updates = self.check_updates().await?;
-
-            for pkg in updates {
-                println!("--> Updating {}...", pkg.name);
-                let status = Command::new("cargo")
-                    .args(["install", &pkg.name])
-                    .stdin(Stdio::inherit())
-                    .stdout(Stdio::inherit())
-                    .stderr(Stdio::inherit())
-                    .status()
-                    .context("Failed to run cargo install")?;
-
-                results.push(InstallResult {
-                    package: pkg.name,
-                    success: status.success(),
-                    message: if status.success() {
-                        None
-                    } else {
-                        Some("cargo update failed".to_string())
-                    },
-                });
-            }
+            self.check_updates()
+                .await?
+                .into_iter()
+                .map(|p| p.name)
+                .collect()
         } else {
-            for pkg in packages {
-                println!("--> Updating {}...", pkg.name);
-                let status = Command::new("cargo")
-                    .args(["install", &pkg.name])
-                    .stdin(Stdio::inherit())
-                    .stdout(Stdio::inherit())
-                    .stderr(Stdio::inherit())
-                    .status()
-                    .context("Failed to run cargo install")?;
+            packages.iter().map(|p| p.name.clone()).collect()
+        };
 
-                results.push(InstallResult {
-                    package: pkg.name.clone(),
-                    success: status.success(),
-                    message: if status.success() {
-                        None
-                    } else {
-                        Some("cargo update failed".to_string())
-                    },
-                });
+        let mut results = vec![];
+        for name in names {
+            println!("--> Updating {}...", name);
+            // --locked builds with the versions the crate was released with;
+            // some crates ship a stale lockfile, so retry without it.
+            let mut status = util::run_inherit("cargo", &["install", "--locked", &name])
+                .context("Failed to run cargo install")?;
+            if !status.success() {
+                println!("--> Retrying {} without --locked...", name);
+                status = util::run_inherit("cargo", &["install", &name])
+                    .context("Failed to run cargo install")?;
             }
+            results.extend(util::batch_results(&[name], &status, "cargo install"));
         }
 
         Ok(results)
     }
+
+    async fn remove(&self, packages: &[String]) -> Result<Vec<InstallResult>> {
+        if packages.is_empty() {
+            return Ok(vec![]);
+        }
+
+        let mut args = vec!["uninstall"];
+        args.extend(packages.iter().map(String::as_str));
+
+        let status = util::run_inherit("cargo", &args).context("Failed to run cargo uninstall")?;
+        Ok(util::batch_results(packages, &status, "cargo uninstall"))
+    }
 }
 
+impl CargoBackend {
+    /// Newest stable version of `name` on crates.io (None on any failure).
+    async fn latest_version(&self, name: &str) -> Option<String> {
+        let url = format!("{}/crates/{}", CRATES_IO_API, name);
+        let response = self.client.get(&url).send().await.ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let krate = response.json::<CrateResponse>().await.ok()?.krate;
+        krate
+            .max_stable_version
+            .clone()
+            .filter(|v| !v.is_empty())
+            .or_else(|| Some(Self::get_version(&krate)).filter(|v| !v.is_empty()))
+    }
+}
+
+/// One crate from `cargo install --list`.
+#[derive(Debug, PartialEq)]
+struct InstalledCrate {
+    name: String,
+    version: String,
+    /// Installed from a registry (no `(path)` / `(git url)` source suffix).
+    from_registry: bool,
+}
+
+/// Parse `cargo install --list`: `name v1.2.3:` or `name v1.2.3 (source):`
+/// headers, each followed by indented binary names.
+fn parse_install_list(stdout: &str) -> Vec<InstalledCrate> {
+    stdout
+        .lines()
+        .filter(|line| !line.starts_with(char::is_whitespace))
+        .filter_map(|line| {
+            let line = line.trim_end().trim_end_matches(':');
+            let mut parts = line.split_whitespace();
+            let name = parts.next()?;
+            let version = parts.next()?.trim_start_matches('v');
+            Some(InstalledCrate {
+                name: name.to_string(),
+                version: version.to_string(),
+                from_registry: parts.next().is_none(),
+            })
+        })
+        .collect()
+}
 
 fn urlencoded(s: &str) -> String {
     s.chars()
@@ -340,4 +392,39 @@ fn urlencoded(s: &str) -> String {
             _ => format!("%{:02X}", c as u8),
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_install_list() {
+        let out = "\
+cargo-edit v0.12.3:
+    cargo-add
+    cargo-rm
+ripgrep v14.1.0:
+    rg
+mytool v0.1.0 (/home/me/src/mytool):
+    mytool
+zap v0.3.0 (https://github.com/example/zap#e4ad671f):
+    zap
+";
+        let got = parse_install_list(out);
+        let summary: Vec<(&str, &str, bool)> = got
+            .iter()
+            .map(|c| (c.name.as_str(), c.version.as_str(), c.from_registry))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("cargo-edit", "0.12.3", true),
+                ("ripgrep", "14.1.0", true),
+                ("mytool", "0.1.0", false),
+                ("zap", "0.3.0", false),
+            ]
+        );
+        assert!(parse_install_list("").is_empty());
+    }
 }
