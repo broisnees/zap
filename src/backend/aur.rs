@@ -620,9 +620,13 @@ fn built_packages(dir: &Path, package: &Package) -> Result<Vec<PathBuf>> {
     if files.is_empty() {
         anyhow::bail!("makepkg produced no package for {}", package.name);
     }
-    files.sort();
-    // Several versions may linger from earlier builds; newest sorts last.
-    Ok(vec![files.pop().unwrap()])
+    // Older builds may linger in the directory; the one makepkg just wrote
+    // is the most recently modified (version strings don't sort lexically).
+    let newest = files
+        .into_iter()
+        .max_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
+        .expect("non-empty");
+    Ok(vec![newest])
 }
 
 /// pacman's own `vercmp` when available, else a close approximation.
@@ -804,10 +808,6 @@ impl PackageManager for AurBackend {
         } else {
             packages.iter().filter(|p| p.extra.aur_url_path.is_some()).cloned().collect()
         };
-        if !aur.is_empty() {
-            // Fetch every PKGBUILD up front, in parallel; builds then run back to back.
-            let _ = self.fetch_snapshots(&aur).await;
-        }
         for pkg in &aur {
             let res = self.install_with_deps(pkg, true).await;
             results.push(InstallResult {
