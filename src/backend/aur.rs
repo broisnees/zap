@@ -1,11 +1,13 @@
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use serde::Deserialize;
+use colored::Colorize;
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use super::sudo;
+use super::util::{batch_results, is_newer};
 use super::{InstallResult, Package, PackageExtra, PackageManager};
 
 const AUR_RPC_URL: &str = "https://aur.archlinux.org/rpc/v5";
@@ -83,8 +85,10 @@ pub struct AurBackend {
 impl AurBackend {
     pub fn new() -> Result<Self> {
         let client = reqwest::Client::builder()
-            .user_agent("zap/0.1.0")
+            .user_agent(concat!("zap/", env!("CARGO_PKG_VERSION")))
             .gzip(true)
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(60))
             .build()
             .context("Failed to create HTTP client")?;
 
@@ -104,31 +108,74 @@ impl AurBackend {
 
         let url = format!("https://aur.archlinux.org{}", url_path);
 
-        let bytes = self
+        let resp = self
             .client
             .get(&url)
             .send()
             .await
-            .context("Failed to download snapshot")?
-            .bytes()
-            .await
-            .context("Failed to read snapshot bytes")?;
-
+            .context("Failed to download snapshot")?;
+        if !resp.status().is_success() {
+            anyhow::bail!("AUR returned {} for {}", resp.status(), package.name);
+        }
+        let bytes = resp.bytes().await.context("Failed to read snapshot bytes")?;
         Ok(bytes.to_vec())
     }
 
-    fn extract_snapshot(&self, pkg_name: &str, data: &[u8]) -> Result<PathBuf> {
-        let pkg_dir = self.build_dir.join(pkg_name);
+    /// Directory a package's snapshot unpacks into. Snapshots are named after
+    /// the pkg*base*, which differs from the package name for split packages.
+    fn pkg_dir(&self, package: &Package) -> PathBuf {
+        let base = package
+            .extra
+            .aur_url_path
+            .as_deref()
+            .and_then(|p| p.rsplit('/').next())
+            .and_then(|f| f.strip_suffix(".tar.gz"))
+            .unwrap_or(&package.name);
+        self.build_dir.join(base)
+    }
+
+    fn extract_snapshot(&self, package: &Package, data: &[u8]) -> Result<PathBuf> {
+        let pkg_dir = self.pkg_dir(package);
 
         if pkg_dir.exists() {
             std::fs::remove_dir_all(&pkg_dir)?;
         }
 
-        let tar_gz = flate2::read::GzDecoder::new(data.as_ref());
+        let tar_gz = flate2::read::GzDecoder::new(data);
         let mut archive = tar::Archive::new(tar_gz);
         archive.unpack(&self.build_dir)?;
 
+        if !pkg_dir.join("PKGBUILD").exists() {
+            anyhow::bail!("snapshot for {} has no PKGBUILD", package.name);
+        }
         Ok(pkg_dir)
+    }
+
+    /// Download and unpack many snapshots at once (bounded parallelism).
+    /// Returns the packages that are ready to build.
+    async fn fetch_snapshots(&self, packages: &[Package]) -> Vec<(Package, Result<PathBuf>)> {
+        use futures::StreamExt;
+        if packages.is_empty() {
+            return Vec::new();
+        }
+        if packages.len() > 1 {
+            println!(
+                "{} downloading {} PKGBUILDs in parallel…",
+                "↓".cyan(),
+                packages.len()
+            );
+        }
+        futures::stream::iter(packages.iter().cloned())
+            .map(|pkg| async move {
+                let res = match self.download_snapshot(&pkg).await {
+                    Ok(bytes) => self.extract_snapshot(&pkg, &bytes),
+                    Err(e) => Err(e),
+                };
+                (pkg, res)
+            })
+            .buffered(crate::download::concurrency())
+            .collect()
+            .await
     }
 
     /// Parse PKGBUILD to extract all dependencies
@@ -328,366 +375,282 @@ impl AurBackend {
         Ok(cleaned_deps)
     }
 
-    /// Check if a package exists in the main Arch repositories
-    fn is_in_main_repos(&self, package: &str) -> bool {
-        // Remove version constraints if present
-        let pkg_name = package.split_whitespace().next().unwrap_or(package);
 
-        let output = Command::new("pacman")
-            .args(["-Ss", "^", pkg_name, "$"])
-            .stdout(Stdio::null())
+    /// Names from `deps` that no installed package satisfies (one `pacman -T`).
+    fn unsatisfied(deps: &[String]) -> Vec<String> {
+        if deps.is_empty() {
+            return Vec::new();
+        }
+        match Command::new("pacman").arg("-T").args(deps).output() {
+            Ok(o) => String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect(),
+            Err(_) => deps.to_vec(),
+        }
+    }
+
+    /// Of `names`, the ones the sync repos provide (one `pacman -Si`).
+    /// makepkg -s installs those itself, so we only resolve the rest via AUR.
+    fn in_repos(names: &[String]) -> HashSet<String> {
+        if names.is_empty() {
+            return HashSet::new();
+        }
+        let Ok(o) = Command::new("pacman")
+            .arg("-Si")
+            .args(names)
+            .env("LC_ALL", "C")
             .stderr(Stdio::null())
-            .output();
-
-        if let Ok(output) = output {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            stdout.lines().any(|line| {
-                line.starts_with(&format!("extra/{}", pkg_name))
-                    || line.starts_with(&format!("community/{}", pkg_name))
-                    || line.starts_with(&format!("core/{}", pkg_name))
-                    || line.starts_with(&format!("multilib/{}", pkg_name))
-            })
-        } else {
-            false
-        }
-    }
-
-    /// Check if a package exists in AUR
-    async fn is_in_aur(&self, package: &str) -> bool {
-        // Remove version constraints
-        let pkg_name = package.split_whitespace().next().unwrap_or(package);
-
-        let url = format!("{}/info/{}", AUR_RPC_URL, urlencoded(pkg_name));
-        if let Ok(response) = self.client.get(&url).send().await {
-            if let Ok(aur_response) = response.json::<AurResponse>().await {
-                return !aur_response.results.is_empty();
-            }
-        }
-        false
-    }
-
-    /// Resolve AUR dependencies for packages iteratively (avoids recursion issues)
-    async fn resolve_aur_dependencies(&self, package: &Package) -> Result<Vec<Package>> {
-        let mut all_deps = Vec::new();
-        let mut visited = HashSet::new();
-        let mut to_process = vec![package.clone()];
-
-        while let Some(current_pkg) = to_process.pop() {
-            let pkg_name = &current_pkg.name;
-
-            // Skip if already processed
-            if visited.contains(pkg_name) {
-                continue;
-            }
-
-            visited.insert(pkg_name.clone());
-
-            // Download and parse PKGBUILD to get dependencies
-            let snapshot = match self.download_snapshot(&current_pkg).await {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!(
-                        "Warning: Could not fetch dependencies for {}: {}",
-                        pkg_name, e
-                    );
-                    continue;
-                }
-            };
-
-            let pkg_dir = match self.extract_snapshot(pkg_name, &snapshot) {
-                Ok(d) => d,
-                Err(e) => {
-                    eprintln!("Warning: Could not extract {}: {}", pkg_name, e);
-                    continue;
-                }
-            };
-
-            let deps = match self.parse_pkgbuild_dependencies(&pkg_dir) {
-                Ok(d) => d,
-                Err(e) => {
-                    eprintln!(
-                        "Warning: Could not parse dependencies for {}: {}",
-                        pkg_name, e
-                    );
-                    continue;
-                }
-            };
-
-            // Resolve each dependency
-            for dep in deps {
-                // Skip if already installed
-                if self.is_installed(&dep).unwrap_or(false) {
-                    continue;
-                }
-
-                // Check if it's in main repos (pacman will handle it)
-                if self.is_in_main_repos(&dep) {
-                    continue;
-                }
-
-                // Check if it's in AUR
-                if self.is_in_aur(&dep).await {
-                    // Get package info from AUR
-                    if let Ok(mut aur_packages) = self.info(&[&dep]).await {
-                        if let Some(dep_pkg) = aur_packages.pop() {
-                            // Add to list if not already present
-                            if !all_deps.iter().any(|p: &Package| p.name == dep_pkg.name) {
-                                all_deps.push(dep_pkg.clone());
-                                // Add to processing queue
-                                to_process.push(dep_pkg);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        Ok(all_deps)
-    }
-
-    /// Install a single package with dependency resolution
-    async fn install_with_deps(&self, package: &Package) -> Result<()> {
-        // Check if already installed
-        if self.is_installed(&package.name)? {
-            return Ok(());
-        }
-
-        // Resolve dependencies
-        println!("--> Resolving dependencies for {}...", package.name);
-        let deps = match self.resolve_aur_dependencies(package).await {
-            Ok(d) => d,
-            Err(e) => {
-                eprintln!("Warning: Could not fully resolve dependencies: {}", e);
-                vec![] // Continue anyway
-            }
+            .output()
+        else {
+            return HashSet::new();
         };
-
-        // Install dependencies first
-        if !deps.is_empty() {
-            println!("--> Installing {} dependencies...", deps.len());
-            let mut failed_deps = Vec::new();
-
-            for dep in &deps {
-                if self.is_installed(&dep.name).unwrap_or(false) {
-                    continue;
-                }
-
-                println!("  --> Installing dependency: {}...", dep.name);
-                match self.install_single_package(dep).await {
-                    Ok(()) => {
-                        println!("  --> {} installed successfully", dep.name);
-                    }
-                    Err(e) => {
-                        eprintln!("  --> Warning: Failed to install {}: {}", dep.name, e);
-                        failed_deps.push((dep.name.clone(), e));
-                        // Continue with other dependencies
-                    }
-                }
-            }
-
-            // If some dependencies failed, warn but continue
-            if !failed_deps.is_empty() {
-                eprintln!(
-                    "Warning: {} dependencies failed to install, continuing anyway...",
-                    failed_deps.len()
-                );
-            }
-        }
-
-        // Install the main package
-        // If it fails, try installing without dependency checks
-        match self.install_single_package(package).await {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                eprintln!("Warning: Installation failed: {}", e);
-                eprintln!("Attempting fallback installation method...");
-
-                // Fallback: try with makepkg directly, let it handle what it can
-                self.fallback_install(package).await
-            }
-        }
-    }
-
-    /// Fallback installation method
-    async fn fallback_install(&self, package: &Package) -> Result<()> {
-        if self.is_installed(&package.name)? {
-            return Ok(());
-        }
-
-        println!(
-            "--> Attempting fallback installation for {}...",
-            package.name
-        );
-        let snapshot = self.download_snapshot(package).await?;
-        let pkg_dir = self.extract_snapshot(&package.name, &snapshot)?;
-
-        // Try building first, then installing manually
-        println!("--> Building package...");
-        let build_status = Command::new("makepkg")
-            .current_dir(&pkg_dir)
-            .arg("-s")
-            .arg("--needed")
-            .arg("--noconfirm")
-            .arg("--skipinteg")
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .status()
-            .context("Failed to run makepkg")?;
-
-        if !build_status.success() {
-            anyhow::bail!("Failed to build {} even with fallback method", package.name);
-        }
-
-        // Find and install the built package
-        let pkg_file = std::fs::read_dir(&pkg_dir)?
-            .filter_map(|e| e.ok())
-            .find(|e| {
-                e.path()
-                    .extension()
-                    .map(|ext| ext == "pkg.tar.zst")
+        let mut found: HashSet<String> = String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .filter_map(|l| l.strip_prefix("Name"))
+            .filter_map(|l| l.split_once(':').map(|(_, v)| v.trim().to_string()))
+            .collect();
+        // Virtual names (e.g. "sh", "java-runtime") are satisfiable from the
+        // repos even though no package has that exact name.
+        for name in names {
+            if !found.contains(name)
+                && Command::new("pacman")
+                    .args(["-Sp", "--print-format", "%n", name])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map(|s| s.success())
                     .unwrap_or(false)
-                    || e.path()
-                        .extension()
-                        .map(|ext| ext == "pkg.tar.xz")
-                        .unwrap_or(false)
-            });
-
-        if let Some(pkg_file) = pkg_file {
-            println!("--> Installing built package...");
-            let pkg_path = pkg_file.path();
-            let pkg_path_str = pkg_path.to_string_lossy();
-            let status =
-                sudo::run_sudo(&["pacman", "-U", "--noconfirm", "--needed", &pkg_path_str])
-                    .context("Failed to install package")?;
-
-            if status.success() {
-                println!(
-                    "--> {} installed successfully (fallback method)",
-                    package.name
-                );
-                Ok(())
-            } else {
-                anyhow::bail!(
-                    "Failed to install {} even with fallback method",
-                    package.name
-                );
+            {
+                found.insert(name.clone());
             }
-        } else {
-            anyhow::bail!("Could not find built package file for {}", package.name);
         }
+        found
     }
 
-    /// Install a single package without dependency resolution
-    async fn install_single_package(&self, package: &Package) -> Result<()> {
-        if self.is_installed(&package.name)? {
+    /// Resolve the AUR packages `package` needs, level by level: each level's
+    /// PKGBUILDs download in parallel and each level costs one `pacman -T`,
+    /// one `pacman -Si` and one batched AUR RPC call — not a process and two
+    /// HTTP requests per dependency. Returns dependencies in build order
+    /// (deepest first); every returned package's snapshot is already unpacked.
+    async fn resolve_aur_dependencies(&self, package: &Package) -> Result<Vec<Package>> {
+        let mut visited: HashSet<String> = HashSet::from([package.name.clone()]);
+        let mut levels: Vec<Vec<Package>> = Vec::new();
+        let mut frontier = vec![package.clone()];
+
+        let mut first = true;
+        while !frontier.is_empty() {
+            let mut ready = Vec::new();
+            let mut dep_names: Vec<String> = Vec::new();
+            for (pkg, res) in self.fetch_snapshots(&frontier).await {
+                match res.and_then(|dir| self.parse_pkgbuild_dependencies(&dir)) {
+                    Ok(deps) => {
+                        dep_names.extend(deps);
+                        ready.push(pkg);
+                    }
+                    Err(e) => eprintln!("  {} {}: {e}", "!".yellow(), pkg.name),
+                }
+            }
+            if first {
+                if ready.is_empty() {
+                    anyhow::bail!("Could not download the PKGBUILD for {}", package.name);
+                }
+                first = false;
+            } else {
+                levels.push(ready);
+            }
+
+            dep_names.sort();
+            dep_names.dedup();
+            dep_names.retain(|d| !visited.contains(d));
+            visited.extend(dep_names.iter().cloned());
+            let missing = Self::unsatisfied(&dep_names);
+            let repo = Self::in_repos(&missing);
+            let aur_names: Vec<&str> = missing
+                .iter()
+                .filter(|d| !repo.contains(*d))
+                .map(String::as_str)
+                .collect();
+
+            frontier = if aur_names.is_empty() {
+                Vec::new()
+            } else {
+                self.info(&aur_names).await.unwrap_or_default()
+            };
+        }
+
+        let mut order = Vec::new();
+        for level in levels.into_iter().rev() {
+            for p in level {
+                if !order.iter().any(|o: &Package| o.name == p.name) {
+                    order.push(p);
+                }
+            }
+        }
+        Ok(order)
+    }
+
+    /// Build and install one package from its already-unpacked snapshot.
+    /// `makepkg -s` pulls repo dependencies; PGP/checksum verification stays on.
+    fn build_package(&self, package: &Package, as_dep: bool) -> Result<()> {
+        let pkg_dir = self.pkg_dir(package);
+        if !pkg_dir.join("PKGBUILD").exists() {
+            anyhow::bail!("PKGBUILD for {} is missing", package.name);
+        }
+        println!("{} building {}…", "→".magenta().bold(), package.name.cyan().bold());
+
+        let mut cmd = Command::new("makepkg");
+        cmd.current_dir(&pkg_dir).args(["-s", "-f", "--noconfirm"]);
+        let status = cmd
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .status()
+            .context("Failed to run makepkg")?;
+        if !status.success() {
+            anyhow::bail!("makepkg failed for {}", package.name);
+        }
+
+        let built = built_packages(&pkg_dir, package)?;
+        let mut args = vec!["pacman", "-U", "--noconfirm"];
+        if as_dep {
+            args.push("--asdeps");
+        }
+        let paths: Vec<String> = built.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        args.extend(paths.iter().map(String::as_str));
+        let status = sudo::run_sudo(&args).context("Failed to run pacman -U")?;
+        if !status.success() {
+            anyhow::bail!("pacman -U failed for {}", package.name);
+        }
+        Ok(())
+    }
+
+    /// Install `package` and the AUR packages it depends on. With `force`,
+    /// rebuild even if some version is installed (that's an upgrade).
+    async fn install_with_deps(&self, package: &Package, force: bool) -> Result<()> {
+        if !force && self.is_installed(&package.name)? {
+            println!("  {} {} is already installed", "✓".green(), package.name);
             return Ok(());
         }
 
-        println!("--> Downloading {}...", package.name);
-        let snapshot = match self.download_snapshot(package).await {
-            Ok(s) => s,
-            Err(e) => anyhow::bail!("Failed to download {}: {}", package.name, e),
+        println!("{} resolving dependencies for {}…", "→".magenta().bold(), package.name);
+        let deps = self.resolve_aur_dependencies(package).await?;
+        let pending: Vec<&Package> = deps
+            .iter()
+            .filter(|d| !self.is_installed(&d.name).unwrap_or(false))
+            .collect();
+        if !pending.is_empty() {
+            println!(
+                "{} {} AUR {}: {}",
+                "→".magenta().bold(),
+                pending.len(),
+                if pending.len() == 1 { "dependency" } else { "dependencies" },
+                pending.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ")
+            );
+        }
+        for dep in pending {
+            self.build_package(dep, true)
+                .with_context(|| format!("dependency {} of {}", dep.name, package.name))?;
+        }
+        self.build_package(package, false)
+    }
+
+    /// Updates for repo packages (`name old -> new`), without a partial sync:
+    /// `checkupdates` uses a private DB copy; otherwise sync then `-Qu`.
+    fn repo_updates(&self) -> Vec<Package> {
+        let output = if super::util::command_exists("checkupdates") {
+            Command::new("checkupdates").env("LC_ALL", "C").output()
+        } else {
+            let _ = sudo::run_sudo_output(&["pacman", "-Sy"]);
+            Command::new("pacman").args(["-Qu"]).env("LC_ALL", "C").output()
         };
+        output
+            .map(|o| parse_arrow_updates(&String::from_utf8_lossy(&o.stdout)))
+            .unwrap_or_default()
+    }
 
-        println!("--> Extracting {}...", package.name);
-        let pkg_dir = match self.extract_snapshot(&package.name, &snapshot) {
-            Ok(d) => d,
-            Err(e) => anyhow::bail!("Failed to extract {}: {}", package.name, e),
-        };
-
-        println!("--> Building and installing {}...", package.name);
-
-        // Use makepkg with dependency handling
-        // First try to install missing dependencies from repos
-        let status = Command::new("makepkg")
-            .current_dir(&pkg_dir)
-            .arg("-si")
-            .arg("--needed")
-            .arg("--noconfirm")
-            .arg("--skipinteg") // Skip integrity checks for faster builds
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .status()
-            .context("Failed to run makepkg")?;
-
-        if !status.success() {
-            // If makepkg failed, try building without installing dependencies
-            // (we handle AUR deps ourselves)
-            println!("--> Retrying build without automatic dependency installation...");
-            let status = Command::new("makepkg")
-                .current_dir(&pkg_dir)
-                .arg("-s")
-                .arg("--needed")
-                .arg("--noconfirm")
-                .arg("--skipinteg")
-                .stdin(Stdio::inherit())
-                .stdout(Stdio::inherit())
-                .stderr(Stdio::inherit())
-                .status()
-                .context("Failed to run makepkg")?;
-
-            if !status.success() {
-                anyhow::bail!("makepkg failed for {}", package.name);
-            }
-
-            // Install the built package
-            let pkg_file = std::fs::read_dir(&pkg_dir)?
-                .filter_map(|e| e.ok())
-                .find(|e| {
-                    e.path()
-                        .extension()
-                        .map(|ext| ext == "pkg.tar.zst")
-                        .unwrap_or(false)
-                        || e.path()
-                            .extension()
-                            .map(|ext| ext == "pkg.tar.xz")
-                            .unwrap_or(false)
-                });
-
-            if let Some(pkg_file) = pkg_file {
-                let pkg_path = pkg_file.path();
-                let pkg_path_str = pkg_path.to_string_lossy();
-                let status =
-                    sudo::run_sudo(&["pacman", "-U", "--noconfirm", "--needed", &pkg_path_str])
-                        .context("Failed to install package")?;
-
-                if !status.success() {
-                    anyhow::bail!("Failed to install {}", package.name);
+    /// Foreign (AUR) packages whose AUR version is newer than the installed one.
+    async fn aur_updates(&self) -> Result<Vec<Package>> {
+        let installed = self.list_installed()?;
+        if installed.is_empty() {
+            return Ok(vec![]);
+        }
+        let names: Vec<&str> = installed.iter().map(|(n, _)| n.as_str()).collect();
+        let mut updates = Vec::new();
+        // The RPC accepts many names per call; stay well under URL limits.
+        for chunk in names.chunks(150) {
+            for mut pkg in self.info(chunk).await? {
+                if let Some((_, have)) = installed.iter().find(|(n, _)| *n == pkg.name) {
+                    if vercmp_newer(&pkg.version, have) {
+                        pkg.installed = true;
+                        pkg.extra.current_version = Some(have.clone());
+                        updates.push(pkg);
+                    }
                 }
-            } else {
-                anyhow::bail!("Could not find built package file for {}", package.name);
             }
         }
-
-        println!("--> {} installed successfully!", package.name);
-        Ok(())
+        Ok(updates)
     }
+}
 
-    fn build_and_install(&self, pkg_dir: &PathBuf, pkg_name: &str) -> Result<()> {
-        let pkgbuild = pkg_dir.join("PKGBUILD");
-        if !pkgbuild.exists() {
-            anyhow::bail!("PKGBUILD not found in {}", pkg_dir.display());
-        }
-
-        let status = Command::new("makepkg")
-            .current_dir(pkg_dir)
-            .arg("-si")
-            .arg("--needed")
-            .arg("--noconfirm")
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .status()
-            .context("Failed to run makepkg")?;
-
-        if !status.success() {
-            anyhow::bail!("makepkg failed for {}", pkg_name);
-        }
-
-        Ok(())
+/// Files makepkg produced for this build (`pkgname-ver-rel-arch.pkg.tar.*`),
+/// excluding signatures and `-debug` packages.
+fn built_packages(dir: &Path, package: &Package) -> Result<Vec<PathBuf>> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            let n = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            n.contains(".pkg.tar") && !n.ends_with(".sig") && !n.contains("-debug-")
+        })
+        .collect();
+    // Prefer the package itself when a split PKGBUILD built several.
+    let own: Vec<PathBuf> = files
+        .iter()
+        .filter(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().starts_with(&format!("{}-", package.name)))
+                .unwrap_or(false)
+        })
+        .cloned()
+        .collect();
+    if !own.is_empty() {
+        files = own;
     }
+    if files.is_empty() {
+        anyhow::bail!("makepkg produced no package for {}", package.name);
+    }
+    files.sort();
+    // Several versions may linger from earlier builds; newest sorts last.
+    Ok(vec![files.pop().unwrap()])
+}
+
+/// pacman's own `vercmp` when available, else a close approximation.
+fn vercmp_newer(candidate: &str, installed: &str) -> bool {
+    if let Ok(o) = Command::new("vercmp").args([candidate, installed]).output() {
+        if let Ok(n) = String::from_utf8_lossy(&o.stdout).trim().parse::<i32>() {
+            return n > 0;
+        }
+    }
+    is_newer(candidate, installed)
+}
+
+/// `name old -> new` lines (checkupdates / pacman -Qu).
+fn parse_arrow_updates(output: &str) -> Vec<Package> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let mut f = line.split_whitespace();
+            let (name, old, arrow, new) = (f.next()?, f.next()?, f.next()?, f.next()?);
+            if arrow != "->" {
+                return None;
+            }
+            let mut pkg = Package::new(name, new);
+            pkg.installed = true;
+            pkg.extra.current_version = Some(old.to_string());
+            Some(pkg)
+        })
+        .collect()
 }
 
 #[async_trait]
@@ -700,28 +663,17 @@ impl PackageManager for AurBackend {
         "aur"
     }
 
+    fn needs_root(&self) -> bool {
+        true
+    }
+
     async fn search(&self, query: &str) -> Result<Vec<Package>> {
         if query.len() < 2 {
             return Ok(vec![]);
         }
 
-        // Try name-only search first
-        let url = format!("{}/search/{}?by=name", AUR_RPC_URL, urlencoded(query));
-
-        let response: AurResponse = self
-            .client
-            .get(&url)
-            .send()
-            .await
-            .context("Failed to send search request")?
-            .json()
-            .await
-            .context("Failed to parse search response")?;
-
-        if response.error.is_some() || response.results.is_empty() {
-            // Fall back to name-desc search
-            let url = format!("{}/search/{}?by=name-desc", AUR_RPC_URL, urlencoded(query));
-
+        for by in ["name", "name-desc"] {
+            let url = format!("{}/search/{}?by={by}", AUR_RPC_URL, urlencoded(query));
             let response: AurResponse = self
                 .client
                 .get(&url)
@@ -732,11 +684,17 @@ impl PackageManager for AurBackend {
                 .await
                 .context("Failed to parse search response")?;
 
-            if let Some(error) = response.error {
+            if let Some(error) = &response.error {
                 if error.contains("Too many") {
                     return Ok(vec![]);
                 }
-                anyhow::bail!("AUR API error: {}", error);
+                if by == "name-desc" {
+                    anyhow::bail!("AUR API error: {}", error);
+                }
+                continue;
+            }
+            if response.results.is_empty() && by == "name" {
+                continue;
             }
 
             let mut results: Vec<Package> =
@@ -749,15 +707,7 @@ impl PackageManager for AurBackend {
             results.truncate(MAX_RESULTS);
             return Ok(results);
         }
-
-        let mut results: Vec<Package> = response.results.into_iter().map(Package::from).collect();
-        results.sort_by(|a, b| {
-            b.popularity
-                .partial_cmp(&a.popularity)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        results.truncate(MAX_RESULTS);
-        Ok(results)
+        Ok(vec![])
     }
 
     async fn info(&self, packages: &[&str]) -> Result<Vec<Package>> {
@@ -787,49 +737,96 @@ impl PackageManager for AurBackend {
             anyhow::bail!("AUR API error: {}", error);
         }
 
-        // Filter out packages without URL paths - these are in AUR database but not installable
-        // (they're likely in main repos and shouldn't be installed via AUR)
-        let aur_packages: Vec<Package> = response
+        // Records without a URL path aren't installable from the AUR.
+        Ok(response
             .results
             .into_iter()
             .map(Package::from)
-            .filter(|pkg| {
-                // Only return packages that have URL paths (are installable via AUR)
-                // Packages without URL paths are in the AUR database but not actually AUR packages
-                pkg.extra.aur_url_path.is_some()
-            })
-            .collect();
-
-        Ok(aur_packages)
+            .filter(|pkg| pkg.extra.aur_url_path.is_some())
+            .collect())
     }
 
     async fn install(&self, packages: &[Package]) -> Result<Vec<InstallResult>> {
         let mut results = vec![];
 
         for package in packages {
-            // Validate that package has AUR URL path before attempting installation
             if package.extra.aur_url_path.is_none() {
                 results.push(InstallResult {
                     package: package.name.clone(),
                     success: false,
                     message: Some(format!(
-                        "Package {} has no AUR URL path (likely in main repos, try pacman instead)",
-                        package.name
+                        "{} is not an AUR package (try: zap pacman install {})",
+                        package.name, package.name
                     )),
                 });
                 continue;
             }
-            
-            let result = self.install_with_deps(package).await;
 
+            let result = self.install_with_deps(package, false).await;
             results.push(InstallResult {
                 package: package.name.clone(),
                 success: result.is_ok(),
-                message: result.err().map(|e: anyhow::Error| e.to_string()),
+                message: result.err().map(|e| format!("{e:#}")),
             });
         }
 
         Ok(results)
+    }
+
+    /// Full system upgrade: repo packages via `pacman -Syu` (never a partial
+    /// upgrade), then rebuild the outdated AUR packages.
+    async fn update(&self, packages: &[Package]) -> Result<Vec<InstallResult>> {
+        let mut results = Vec::new();
+        let repo_requested =
+            packages.is_empty() || packages.iter().any(|p| p.extra.aur_url_path.is_none());
+
+        if repo_requested {
+            println!("{} upgrading repo packages (pacman -Syu)…", "→".magenta().bold());
+            let status = sudo::run_sudo(&["pacman", "-Syu", "--noconfirm"])
+                .context("Failed to run pacman -Syu")?;
+            let repo: Vec<&str> = packages
+                .iter()
+                .filter(|p| p.extra.aur_url_path.is_none())
+                .map(|p| p.name.as_str())
+                .collect();
+            results.extend(batch_results(
+                if repo.is_empty() { &["repo packages"][..] } else { &repo[..] },
+                &status,
+                "pacman -Syu",
+            ));
+            if !status.success() {
+                return Ok(results);
+            }
+        }
+
+        let aur: Vec<Package> = if packages.is_empty() {
+            self.aur_updates().await?
+        } else {
+            packages.iter().filter(|p| p.extra.aur_url_path.is_some()).cloned().collect()
+        };
+        if !aur.is_empty() {
+            // Fetch every PKGBUILD up front, in parallel; builds then run back to back.
+            let _ = self.fetch_snapshots(&aur).await;
+        }
+        for pkg in &aur {
+            let res = self.install_with_deps(pkg, true).await;
+            results.push(InstallResult {
+                package: pkg.name.clone(),
+                success: res.is_ok(),
+                message: res.err().map(|e| format!("{e:#}")),
+            });
+        }
+        Ok(results)
+    }
+
+    async fn remove(&self, packages: &[String]) -> Result<Vec<InstallResult>> {
+        let mut args = vec!["pacman", "-Rns"];
+        if crate::backend::bootstrap::auto_approve() {
+            args.push("--noconfirm");
+        }
+        args.extend(packages.iter().map(String::as_str));
+        let status = sudo::run_sudo(&args).context("Failed to run pacman -Rns")?;
+        Ok(batch_results(packages, &status, "pacman -Rns"))
     }
 
     fn is_installed(&self, package: &str) -> Result<bool> {
@@ -855,35 +852,19 @@ impl PackageManager for AurBackend {
         Ok(stdout
             .lines()
             .filter_map(|line| {
-                let parts: Vec<_> = line.split_whitespace().collect();
-                if parts.len() >= 2 {
-                    Some((parts[0].to_string(), parts[1].to_string()))
-                } else {
-                    None
-                }
+                let mut parts = line.split_whitespace();
+                Some((parts.next()?.to_string(), parts.next()?.to_string()))
             })
             .collect())
     }
 
+    /// Repo and AUR updates together, so `zap update` on Arch covers the
+    /// whole system. Repo entries have no `aur_url_path`.
     async fn check_updates(&self) -> Result<Vec<Package>> {
-        let installed = self.list_installed()?;
-        if installed.is_empty() {
-            return Ok(vec![]);
-        }
-
-        let names: Vec<&str> = installed.iter().map(|(n, _)| n.as_str()).collect();
-        let aur_packages = self.info(&names).await?;
-
-        let mut updates = vec![];
-        for pkg in aur_packages {
-            if let Some((_, installed_ver)) = installed.iter().find(|(n, _)| *n == pkg.name) {
-                if installed_ver != &pkg.version {
-                    updates.push(pkg);
-                }
-            }
-        }
-
-        Ok(updates)
+        let repo = tokio::task::block_in_place(|| self.repo_updates());
+        let mut all = repo;
+        all.extend(self.aur_updates().await?);
+        Ok(all)
     }
 }
 
@@ -894,11 +875,35 @@ fn get_build_dir() -> Result<PathBuf> {
 }
 
 fn urlencoded(s: &str) -> String {
-    s.chars()
-        .map(|c| match c {
-            'a'..='z' | 'A'..='Z' | '0'..='9' | '-' | '_' | '.' | '~' => c.to_string(),
-            ' ' => "+".to_string(),
-            _ => format!("%{:02X}", c as u8),
-        })
-        .collect()
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_checkupdates_output() {
+        let out = "linux 6.6.1.arch1-1 -> 6.6.2.arch1-1\nfirefox 120.0-1 -> 120.0.1-1\nnoise line\n";
+        let u = parse_arrow_updates(out);
+        assert_eq!(u.len(), 2);
+        assert_eq!(u[0].name, "linux");
+        assert_eq!(u[0].version, "6.6.2.arch1-1");
+        assert_eq!(u[0].extra.current_version.as_deref(), Some("6.6.1.arch1-1"));
+        assert!(u[0].extra.aur_url_path.is_none());
+    }
+
+    #[test]
+    fn encodes_utf8_bytes() {
+        assert_eq!(urlencoded("a b"), "a+b");
+        assert_eq!(urlencoded("é"), "%C3%A9");
+    }
 }

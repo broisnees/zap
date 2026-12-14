@@ -23,7 +23,7 @@ pub fn set_auto_approve(value: bool) {
     AUTO_APPROVE.store(value, Ordering::Relaxed);
 }
 
-fn auto_approve() -> bool {
+pub fn auto_approve() -> bool {
     AUTO_APPROVE.load(Ordering::Relaxed)
 }
 

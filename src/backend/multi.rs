@@ -1,22 +1,17 @@
 use anyhow::Result;
 use colored::Colorize;
+use futures::StreamExt;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::{detect_available_package_managers, Package, PackageManager, InstallResult};
+use super::{detect_available_package_managers, InstallResult, Package, PackageManager};
 
 /// Detected package type for a given package name
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PackageType {
-    /// System package (pacman, apt, dnf, etc.)
-    System,
-    /// npm package
+    /// npm package (scoped `@x/y`, or `x/y` that isn't a Go/Deno path)
     Npm,
-    /// pip package
-    Pip,
-    /// Cargo package
-    Cargo,
-    /// Go package
+    /// Go module path
     Go,
     /// Unknown - will try all backends
     Unknown,
@@ -24,32 +19,26 @@ pub enum PackageType {
 
 /// Detect the likely package type from a package name
 pub fn detect_package_type(name: &str) -> PackageType {
-    // Check for explicit npm scoped packages
-    if name.starts_with("@") {
-        return PackageType::Npm;
-    }
-
-    // Check for npm packages with slashes (but not Go packages)
-    if name.contains("/") && !name.starts_with("github.com/") && !name.starts_with("golang.org/") && !name.starts_with("gopkg.in/") && !name.starts_with("deno.land/") {
-        // Could be npm scoped package without @
-        // But also could be other things, so we'll try npm first
-        return PackageType::Npm;
-    }
-
-    // Check for Go-style packages
-    if name.starts_with("github.com/") || name.starts_with("golang.org/") || name.starts_with("gopkg.in/") {
+    const GO_HOSTS: [&str; 3] = ["github.com/", "golang.org/", "gopkg.in/"];
+    if GO_HOSTS.iter().any(|h| name.starts_with(h)) {
         return PackageType::Go;
     }
-
-    // Check for Deno packages
-    if name.starts_with("deno.land/") {
-        return PackageType::Npm; // Use npm type for now, will be handled by deno backend
+    if name.starts_with('@') || (name.contains('/') && !name.starts_with("deno.land/")) {
+        return PackageType::Npm;
     }
-
-    // For everything else, assume it could be a system package or language package
-    // We'll try system packages first, then language packages
+    if name.starts_with("deno.land/") {
+        return PackageType::Npm; // npm first, deno handles deno.land paths
+    }
     PackageType::Unknown
 }
+
+/// Native managers first, then universal ones, AUR last among system sources
+/// (pacman must win over AUR so repo packages never get built from source).
+const SYSTEM_ORDER: [&str; 12] = [
+    "pacman", "apt", "dnf", "zypper", "pkg", "brew", "winget", "scoop", "choco", "flatpak", "snap",
+    "aur",
+];
+const LANGUAGE_ORDER: [&str; 6] = ["npm", "pip", "cargo", "go", "deno", "pub"];
 
 /// Multi-backend manager that can search across all available package managers
 pub struct MultiBackend {
@@ -81,345 +70,203 @@ impl MultiBackend {
         self.backends.iter().find(|(bid, _)| bid == id).map(|(_, b)| b)
     }
 
-    /// Search across all backends for a package
-    pub async fn search_all(&self, query: &str) -> Result<Vec<(String, Vec<Package>)>> {
-        let mut results = Vec::new();
-
-        // Search in parallel across all backends
-        let mut futures = Vec::new();
-        for (id, backend) in &self.backends {
-            let id_clone = id.clone();
-            let backend_clone = Arc::clone(backend);
-            let query_clone = query.to_string();
-            futures.push(async move {
-                match backend_clone.search(&query_clone).await {
-                    Ok(packages) => Some((id_clone, packages)),
-                    Err(_) => None,
-                }
-            });
-        }
-
-        // Wait for all searches to complete
-        for future in futures {
-            if let Some((id, packages)) = future.await {
-                if !packages.is_empty() {
-                    results.push((id, packages));
-                }
-            }
-        }
-
-        Ok(results)
+    pub fn any_needs_root(&self) -> bool {
+        self.backends.iter().any(|(_, b)| b.needs_root())
     }
 
-    /// Get info for a package across all backends
-    pub async fn info_all(&self, package_name: &str) -> Result<Vec<(String, Vec<Package>)>> {
-        let mut results = Vec::new();
-
-        // Try to get info from all backends
-        let mut futures = Vec::new();
-        for (id, backend) in &self.backends {
-            let id_clone = id.clone();
-            let backend_clone = Arc::clone(backend);
-            let name_clone = package_name.to_string();
-            futures.push(async move {
-                match backend_clone.info(&[&name_clone]).await {
-                    Ok(packages) if !packages.is_empty() => Some((id_clone, packages)),
-                    _ => None,
-                }
-            });
+    /// Backends to try for `name`, best first.
+    fn candidates(&self, name: &str) -> Vec<&str> {
+        let order: Vec<&str> = match detect_package_type(name) {
+            PackageType::Npm => vec!["npm", "deno"],
+            PackageType::Go => vec!["go"],
+            PackageType::Unknown => SYSTEM_ORDER.iter().chain(LANGUAGE_ORDER.iter()).copied().collect(),
+        };
+        let mut ids: Vec<&str> = order
+            .into_iter()
+            .filter(|id| self.get_backend(id).is_some())
+            .collect();
+        // Anything available we didn't list (e.g. a new backend) goes last.
+        for (id, _) in &self.backends {
+            if !ids.contains(&id.as_str()) && !matches!(id.as_str(), "dockerhub" | "zsh") {
+                ids.push(id.as_str());
+            }
         }
+        ids
+    }
 
-        // Wait for all info requests to complete
-        for future in futures {
-            if let Some((id, packages)) = future.await {
-                results.push((id, packages));
+    /// Find which backend provides each package. Every (package, backend)
+    /// lookup runs concurrently — the old code asked one backend at a time,
+    /// so a package only npm had waited on every system manager first.
+    async fn resolve(&self, names: &[String]) -> Vec<(String, Option<(String, Vec<Package>)>)> {
+        let mut jobs = Vec::new();
+        for name in names {
+            for id in self.candidates(name) {
+                if let Some(backend) = self.get_backend(id) {
+                    jobs.push((name.clone(), id.to_string(), Arc::clone(backend)));
+                }
             }
         }
 
-        Ok(results)
+        let found: HashMap<(String, String), Vec<Package>> = futures::stream::iter(jobs)
+            .map(|(name, id, backend)| {
+                tokio::spawn(async move {
+                    let res = backend.info(&[name.as_str()]).await;
+                    (name, id, res)
+                })
+            })
+            .buffer_unordered(16)
+            .filter_map(|joined| async move {
+                let (name, id, res) = joined.ok()?;
+                let mut pkgs = res.ok()?;
+                // AUR records without a snapshot URL live in the repos.
+                if id == "aur" {
+                    pkgs.retain(|p| p.extra.aur_url_path.is_some());
+                }
+                (!pkgs.is_empty()).then(|| ((name, id), pkgs))
+            })
+            .collect()
+            .await;
+
+        names
+            .iter()
+            .map(|name| {
+                let pick = self.candidates(name).into_iter().find_map(|id| {
+                    found
+                        .get(&(name.clone(), id.to_string()))
+                        .map(|p| (id.to_string(), p.clone()))
+                });
+                (name.clone(), pick)
+            })
+            .collect()
     }
 
     /// Install packages, automatically detecting which backend to use for each
     pub async fn install_auto(&self, package_names: Vec<String>) -> Result<Vec<InstallResult>> {
         let mut all_results = Vec::new();
-        let mut packages_by_backend: HashMap<String, Vec<Package>> = HashMap::new();
+        let mut by_backend: Vec<(String, Vec<Package>)> = Vec::new();
 
-        // For each package, try to find it in appropriate backends
-        for package_name in package_names {
-            let pkg_type = detect_package_type(&package_name);
-            let mut found = false;
+        let spinner = spinner(&format!(
+            "finding {} across {} package managers…",
+            package_names.len(),
+            self.backends.len()
+        ));
+        let resolved = self.resolve(&package_names).await;
+        spinner.finish_and_clear();
 
-            // Try backends based on detected type
-            let backends_to_try: Vec<&str> = match pkg_type {
-                PackageType::Npm => vec!["npm", "deno"], // Try npm first, then deno
-                PackageType::Pip => vec!["pip"],
-                PackageType::Cargo => vec!["cargo"],
-                PackageType::Go => vec!["go"],
-                PackageType::System => {
-                    // For system packages, try all system backends
-                    // Order matters: try native package managers first, then AUR/universal
-                    // CRITICAL: pacman must come before AUR to avoid installing main repo packages via AUR
-                    let priority_order = ["pacman", "apt", "dnf", "zypper", "pkg", "brew", "winget", "scoop", "choco"];
-                    let mut system_backends: Vec<&str> = Vec::new();
-                    
-                    // Add backends in priority order
-                    for priority_id in &priority_order {
-                        if self.backends.iter().any(|(id, _)| id == *priority_id) {
-                            system_backends.push(priority_id);
-                        }
-                    }
-                    
-                    // Add any other system backends not in priority list
-                    for (id, _) in &self.backends {
-                        if matches!(
-                            id.as_str(),
-                            "pacman" | "apt" | "dnf" | "zypper" | "pkg" | "brew"
-                                | "winget" | "scoop" | "choco"
-                        ) && !system_backends.contains(&id.as_str()) {
-                            system_backends.push(id.as_str());
-                        }
-                    }
-                    
-                    // Then add AUR and universal package managers (AUR should be last for system packages)
-                    let mut aur_universal: Vec<&str> = self
-                        .backends
-                        .iter()
-                        .filter(|(id, _)| {
-                            matches!(id.as_str(), "flatpak" | "snap")
-                        })
-                        .map(|(id, _)| id.as_str())
-                        .collect();
-                    
-                    // Add AUR last (after flatpak/snap)
-                    if self.backends.iter().any(|(id, _)| id == "aur") {
-                        aur_universal.push("aur");
-                    }
-                    
-                    system_backends.append(&mut aur_universal);
-                    system_backends
-                }
-                PackageType::Unknown => {
-                    // For unknown packages, try system backends first, then language backends
-                    // CRITICAL: pacman must come before AUR
-                    let priority_order = ["pacman", "apt", "dnf", "zypper", "pkg", "brew", "winget", "scoop", "choco", "flatpak", "snap", "aur"];
-                    let mut backends: Vec<&str> = Vec::new();
-                    
-                    // Add backends in priority order
-                    for priority_id in &priority_order {
-                        if self.backends.iter().any(|(id, _)| id == *priority_id) {
-                            backends.push(priority_id);
-                        }
-                    }
-                    
-                    // Add any other system backends not in priority list
-                    for (id, _) in &self.backends {
-                        if matches!(
-                            id.as_str(),
-                            "pacman" | "apt" | "dnf" | "zypper" | "pkg" | "brew"
-                                | "winget" | "scoop" | "choco" | "aur" | "flatpak" | "snap"
-                        ) && !backends.contains(&id.as_str()) {
-                            backends.push(id.as_str());
-                        }
-                    }
-                    
-                    // Then add language package managers
-                    let mut lang_backends: Vec<&str> = self
-                        .backends
-                        .iter()
-                        .filter(|(id, _)| {
-                            matches!(id.as_str(), "npm" | "pip" | "cargo" | "go" | "deno" | "pub")
-                        })
-                        .map(|(id, _)| id.as_str())
-                        .collect();
-                    
-                    backends.append(&mut lang_backends);
-                    backends
-                }
-            };
-
-            // Try each backend in order
-            for backend_id in backends_to_try {
-                if let Some(backend) = self.get_backend(backend_id) {
-                    match backend.info(&[&package_name]).await {
-                        Ok(mut packages) if !packages.is_empty() => {
-                            // For AUR backend, filter out packages without URL paths (they're not installable via AUR)
-                            if backend_id == "aur" {
-                                packages.retain(|pkg| {
-                                    let has_url_path = pkg.extra.aur_url_path.is_some();
-                                    if !has_url_path {
-                                        // This package is in AUR database but not installable via AUR
-                                        // (likely in main repos), so skip it and try next backend
-                                    }
-                                    has_url_path
-                                });
-                                
-                                // If all packages were filtered out, continue to next backend
-                                if packages.is_empty() {
-                                    continue;
-                                }
-                            }
-                            
-                            // Found it! Add to the appropriate backend's list
-                            println!("{} {} {}", "→".magenta().bold(), package_name.cyan().bold(), format!("({})", backend_id).bright_black());
-                            packages_by_backend
-                                .entry(backend_id.to_string())
-                                .or_insert_with(Vec::new)
-                                .append(&mut packages);
-                            found = true;
-                            break; // Found in this backend, no need to try others
-                        }
-                        Ok(_) => {
-                            // Package not found in this backend, continue silently
-                        }
-                        Err(e) => {
-                            // Error searching, but continue trying other backends
-                            // Only show error if it's not a "not found" type error
-                            if !e.to_string().contains("not found") && !e.to_string().contains("No package") {
-                                eprintln!("  --> Warning: {} error: {}", backend_id, e);
-                            }
-                        }
+        for (name, pick) in resolved {
+            match pick {
+                Some((id, mut pkgs)) => {
+                    println!(
+                        "{} {} {}",
+                        "→".magenta().bold(),
+                        name.cyan().bold(),
+                        format!("({id})").bright_black()
+                    );
+                    pkgs.truncate(1);
+                    match by_backend.iter_mut().find(|(b, _)| *b == id) {
+                        Some((_, list)) => list.append(&mut pkgs),
+                        None => by_backend.push((id, pkgs)),
                     }
                 }
-            }
-
-            // If not found in preferred backends, try all remaining backends
-            if !found {
-                for (backend_id, backend) in &self.backends {
-                    // Skip if we already tried this backend
-                    let already_tried = match pkg_type {
-                        PackageType::Npm => backend_id == "npm",
-                        PackageType::Pip => backend_id == "pip",
-                        PackageType::Cargo => backend_id == "cargo",
-                        PackageType::Go => backend_id == "go",
-                        PackageType::System => {
-                            matches!(
-                                backend_id.as_str(),
-                                "pacman" | "aur" | "apt" | "dnf" | "zypper" | "pkg" | "brew"
-                                    | "winget" | "scoop" | "choco" | "flatpak" | "snap"
-                            )
-                        }
-                        PackageType::Unknown => false, // Already tried all
-                    };
-
-                    if !already_tried {
-                        if let Ok(mut packages) = backend.info(&[&package_name]).await {
-                            if !packages.is_empty() {
-                                packages_by_backend
-                                    .entry(backend_id.clone())
-                                    .or_insert_with(Vec::new)
-                                    .append(&mut packages);
-                                found = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-
-            if !found {
-                all_results.push(InstallResult {
-                    package: package_name.clone(),
+                None => all_results.push(InstallResult {
+                    package: name.clone(),
                     success: false,
-                    message: Some(format!("Package '{}' not found in any backend", package_name)),
-                });
+                    message: Some(format!("'{name}' not found in any package manager")),
+                }),
             }
         }
 
-        // Install packages grouped by backend
-        for (backend_id, packages) in packages_by_backend {
-            if let Some(backend) = self.get_backend(&backend_id) {
-                match backend.install(&packages).await {
-                    Ok(mut results) => {
-                        // Check for failed installations and try fallback
-                        let failed_packages: Vec<String> = results
-                            .iter()
-                            .filter(|r| !r.success)
-                            .map(|r| r.package.clone())
-                            .collect();
-                        
-                        // If AUR installation failed for some packages, try pacman as fallback
-                        if backend_id == "aur" && !failed_packages.is_empty() {
-                            if let Some(pacman_backend) = self.get_backend("pacman") {
-                                println!();
-                                println!("--> Attempting fallback installation via pacman for failed packages...");
-                                for failed_pkg in &failed_packages {
-                                    if let Ok(pacman_packages) = pacman_backend.info(&[failed_pkg]).await {
-                                        if !pacman_packages.is_empty() {
-                                            println!("  --> Found '{}' in pacman, installing...", failed_pkg);
-                                            if let Ok(mut fallback_results) = pacman_backend.install(&pacman_packages).await {
-                                                // Replace failed result with successful fallback result
-                                                results.retain(|r| r.package != *failed_pkg);
-                                                all_results.append(&mut fallback_results);
-                                            }
-                                        }
-                                    }
+        // Installs run one manager at a time: they share the terminal (and
+        // sometimes a lock), and their output must stay readable.
+        for (backend_id, packages) in by_backend {
+            let Some(backend) = self.get_backend(&backend_id) else { continue };
+            let results = match backend.install(&packages).await {
+                Ok(r) => r,
+                Err(e) => packages
+                    .iter()
+                    .map(|p| InstallResult {
+                        package: p.name.clone(),
+                        success: false,
+                        message: Some(format!("{backend_id}: {e}")),
+                    })
+                    .collect(),
+            };
+
+            // AUR build failed but the repos have it: install from pacman.
+            if backend_id == "aur" {
+                if let Some(pacman) = self.get_backend("pacman") {
+                    for r in &results {
+                        if r.success {
+                            continue;
+                        }
+                        if let Ok(pkgs) = pacman.info(&[r.package.as_str()]).await {
+                            if !pkgs.is_empty() {
+                                println!("{} retrying {} via pacman", "→".magenta().bold(), r.package);
+                                if let Ok(mut fb) = pacman.install(&pkgs).await {
+                                    all_results.append(&mut fb);
+                                    continue;
                                 }
                             }
                         }
-                        
-                        all_results.append(&mut results);
                     }
-                    Err(e) => {
-                        // If AUR installation completely failed, try pacman as fallback
-                        if backend_id == "aur" {
-                            if let Some(pacman_backend) = self.get_backend("pacman") {
-                                println!();
-                                println!("--> Installation via AUR failed, attempting fallback via pacman...");
-                                let mut fallback_success = false;
-                                for pkg in &packages {
-                                    if let Ok(pacman_packages) = pacman_backend.info(&[&pkg.name]).await {
-                                        if !pacman_packages.is_empty() {
-                                            println!("  --> Found '{}' in pacman, installing...", pkg.name);
-                                            if let Ok(mut fallback_results) = pacman_backend.install(&pacman_packages).await {
-                                                all_results.append(&mut fallback_results);
-                                                fallback_success = true;
-                                                continue;
-                                            }
-                                        }
-                                    }
-                                }
-                                
-                                if !fallback_success {
-                                    // Mark all packages as failed
-                                    for pkg in packages {
-                                        all_results.push(InstallResult {
-                                            package: pkg.name,
-                                            success: false,
-                                            message: Some(format!("Installation via {} failed: {}", backend_id, e)),
-                                        });
-                                    }
-                                }
-                            } else {
-                                // No pacman fallback available, mark as failed
-                                for pkg in packages {
-                                    all_results.push(InstallResult {
-                                        package: pkg.name,
-                                        success: false,
-                                        message: Some(format!("Installation via {} failed: {}", backend_id, e)),
-                                    });
-                                }
-                            }
-                        } else {
-                            // Mark all packages as failed
-                            for pkg in packages {
-                                all_results.push(InstallResult {
-                                    package: pkg.name,
-                                    success: false,
-                                    message: Some(format!("Installation via {} failed: {}", backend_id, e)),
-                                });
-                            }
-                        }
-                    }
+                    all_results.extend(results.into_iter().filter(|r| r.success));
+                    continue;
                 }
             }
+            all_results.extend(results);
         }
 
         Ok(all_results)
     }
+
+    /// Check every manager for updates at the same time.
+    /// Returns (backend id, display name, updates or error) in a stable order.
+    pub async fn check_all(&self) -> Vec<(String, String, Result<Vec<Package>, String>)> {
+        // AUR's check already covers the pacman repos; checking both would
+        // run two syncs and list repo packages twice.
+        let skip_pacman = self.get_backend("aur").is_some();
+        let targets: Vec<(String, Arc<dyn PackageManager>)> = self
+            .backends
+            .iter()
+            .filter(|(id, _)| !matches!(id.as_str(), "dockerhub" | "zsh"))
+            .filter(|(id, _)| !(skip_pacman && id == "pacman"))
+            .map(|(id, b)| (id.clone(), Arc::clone(b)))
+            .collect();
+
+        let spinner = spinner(&format!("checking {} package managers…", targets.len()));
+        let handles: Vec<_> = targets
+            .into_iter()
+            .map(|(id, b)| {
+                tokio::spawn(async move {
+                    let name = b.name().to_string();
+                    let res = b.check_updates().await.map_err(|e| format!("{e:#}"));
+                    (id, name, res)
+                })
+            })
+            .collect();
+        let mut out = Vec::new();
+        for h in futures::future::join_all(handles).await {
+            if let Ok(r) = h {
+                out.push(r);
+            }
+        }
+        spinner.finish_and_clear();
+        out
+    }
+}
+
+fn spinner(msg: &str) -> indicatif::ProgressBar {
+    let pb = indicatif::ProgressBar::new_spinner();
+    if let Ok(style) = indicatif::ProgressStyle::with_template("{spinner:.cyan} {msg}") {
+        pb.set_style(style);
+    }
+    pb.set_message(msg.to_string());
+    pb.enable_steady_tick(std::time::Duration::from_millis(100));
+    pb
 }
 
 /// Create a backend by its ID string
-fn create_backend_by_id(id: &str) -> Result<Arc<dyn PackageManager>> {
+pub fn create_backend_by_id(id: &str) -> Result<Arc<dyn PackageManager>> {
     match id {
         "apt" => Ok(Arc::new(super::apt::AptBackend::new()?)),
         "aur" => Ok(Arc::new(super::aur::AurBackend::new()?)),
@@ -445,3 +292,14 @@ fn create_backend_by_id(id: &str) -> Result<Arc<dyn PackageManager>> {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_package_types() {
+        assert_eq!(detect_package_type("@types/node"), PackageType::Npm);
+        assert_eq!(detect_package_type("github.com/x/y"), PackageType::Go);
+        assert_eq!(detect_package_type("ripgrep"), PackageType::Unknown);
+    }
+}

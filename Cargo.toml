@@ -8,6 +8,7 @@ authors = ["nees"]
 [dependencies]
 # CLI and TUI
 clap = { version = "4.4", features = ["derive"] }
+clap_complete = "4.4"
 ratatui = "0.28"
 crossterm = { version = "0.28", features = ["event-stream"] }
 
