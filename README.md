@@ -26,10 +26,9 @@ Download the latest release for your platform from [GitHub Releases](https://git
 | Platform | Architecture | Download |
 |----------|--------------|----------|
 | Linux | x86_64 | [zap-x86_64-unknown-linux-gnu.tar.gz](https://github.com/broisnischal/zap/releases/latest/download/zap-x86_64-unknown-linux-gnu.tar.gz) |
-| Linux | ARM64 | [zap-aarch64-unknown-linux-gnu.tar.gz](https://github.com/broisnischal/zap/releases/latest/download/zap-aarch64-unknown-linux-gnu.tar.gz) |
+| Linux | ARM64 | [zap-aarch64-unknown-linux-gnu.tar.gz](https://github.com/broisnischal/zap/releases/latest/download/zap-aarch64-unknown-linux-gnu.tar.gz) (from the next release on) |
 | macOS | Intel | [zap-x86_64-apple-darwin.tar.gz](https://github.com/broisnischal/zap/releases/latest/download/zap-x86_64-apple-darwin.tar.gz) |
 | macOS | Apple Silicon | [zap-aarch64-apple-darwin.tar.gz](https://github.com/broisnischal/zap/releases/latest/download/zap-aarch64-apple-darwin.tar.gz) |
-| FreeBSD | x86_64 | [zap-x86_64-unknown-freebsd.tar.gz](https://github.com/broisnischal/zap/releases/latest/download/zap-x86_64-unknown-freebsd.tar.gz) |
 
 ```bash
 # Example: Linux x86_64
@@ -113,6 +112,9 @@ cargo install --path . --force
 - **🔄 Multi-Backend** - Switch between package managers with `-b` flag
 - **🌍 Cross-Platform** - Works on Linux, macOS, FreeBSD, and more
 - **🧰 Self-Bootstrapping** - Installs missing package managers (winget/scoop/choco) and runtimes (Python for pip) on demand
+- **🚀 Parallel downloads** - apt archives download 8 at a time (each checked against apt's signed SHA-256); dnf, Homebrew and AUR PKGBUILDs fetch in parallel too
+- **⬆️ One-command upgrades** - `zap update --all` checks every package manager at once and upgrades them in one go
+- **🔁 Self-update** - `zap self-update` swaps in the latest release in place, checksum-verified
 
 ## Usage
 
@@ -195,11 +197,40 @@ zap -b pip info numpy
 
 ### Update Packages
 ```bash
-# Check and update packages
+# Upgrade everything from your system package manager (asks first; -y skips)
 zap update
 
-# Update packages from specific backend
+# Only see what would be upgraded
+zap outdated               # same as: zap update --check
+
+# Upgrade just some packages
+zap update tmux nodejs
+
+# Every package manager at once: apt/dnf/pacman+AUR, flatpak, snap, npm, pip, cargo, brew…
+zap update --all
+zap outdated --all
+
+# One specific manager
+zap npm update
 zap -b cargo update
+```
+
+Upgrades are always done the way each manager expects: `apt-get install --only-upgrade`
+(packages keep their "automatically installed" mark), a full `pacman -Syu` on Arch
+(never a partial upgrade) followed by rebuilding outdated AUR packages, `dnf upgrade`, and so on.
+
+### Remove Packages
+```bash
+zap remove ripgrep         # aliases: rm, uninstall
+zap npm remove typescript
+zap -y remove sl           # no confirmation
+```
+
+### Shell Completions
+```bash
+zap completions bash > ~/.local/share/bash-completion/completions/zap
+zap completions zsh  > "${fpath[1]}/_zap"
+zap completions fish > ~/.config/fish/completions/zap.fish
 ```
 
 ### System Info
@@ -248,14 +279,17 @@ Use `zap search -I <term>` with `-b npm` or `-b pip` for fuzzy selection inside 
 | Command | Alias | Description |
 |---------|-------|-------------|
 | `search <query>` | `s` | Search for packages |
-| `install <packages>` | `i` | Install packages |
+| `install <packages>` | `i`, `add` | Install packages |
+| `remove <packages>` | `rm`, `uninstall` | Remove packages |
 | `info <package>` | - | Show package details |
 | `interactive` | `int` | Interactive mode |
-| `update` | - | Update packages |
+| `update [packages] [--check] [--all]` | `up`, `upgrade` | Upgrade packages |
+| `outdated [--all]` | - | List available updates |
 | `system` | - | Show system info |
 | `managers` | `pm` | List available package managers |
 | `list` | `ls` | Show packages installed via current backend |
-| `self-update` | `selfupdate` | Check for zap CLI updates |
+| `self-update [--check] [--force]` | `selfupdate` | Update zap itself |
+| `completions <shell>` | - | Print shell completions |
 | `devtools` | - | Show curated developer tools suggestions |
 
 ## Global Options
@@ -272,18 +306,30 @@ Use `zap search -I <term>` with `-b npm` or `-b pip` for fuzzy selection inside 
 ```
 System:     apt, aur, brew, dnf, pacman, pkg, zypper, winget, scoop, choco
 Universal:  flatpak, snap
-Language:   cargo, go, pip, npm
+Language:   cargo, go, pip, npm, deno, pub
 ```
 
 `zap` will automatically prompt to install missing Windows package managers (winget, Scoop, Chocolatey) or Python for the `pip` backend. Use `-y/--yes` to auto-approve those prompts in non-interactive environments.
 
 ## Updating zap
 
-- `zap` automatically checks GitHub Releases once per run (set `ZAP_DISABLE_UPDATE_CHECK=1` to skip).
-- Run `zap self-update` at any time to compare your binary against the latest release.
-- To update manually, rerun the install script:
-  - Linux/macOS: `curl -fsSL https://raw.githubusercontent.com/broisnischal/zap/master/install.sh | bash -s latest`
-  - Windows: download the newest ZIP from the [releases page](https://github.com/broisnischal/zap/releases) and replace `zap.exe`.
+```bash
+zap self-update            # download, verify and install the latest release
+zap self-update --check    # only tell me if there's a newer one
+```
+
+`self-update` downloads the build for your platform, checks its SHA-256 against the
+release's `checksums.txt`, runs it once to make sure it works, then replaces the old
+binary in a single atomic step (it uses sudo if zap lives in a root-owned directory such
+as `/usr/local/bin`; on Windows the old `zap.exe` is moved aside and cleaned up on the next run).
+If zap was installed by Homebrew, Nix or a distro package, it tells you to update it there instead.
+
+zap also checks for a new release in the background at most once a day and prints a
+one-line notice after your command finishes, so commands never wait on the network.
+Set `ZAP_DISABLE_UPDATE_CHECK=1` to turn that off.
+
+Re-running the install script also works and replaces the old binary in place:
+`curl -fsSL https://raw.githubusercontent.com/broisnischal/zap/master/install.sh | bash`
 
 ## How It Works
 
@@ -318,6 +364,9 @@ Language:   cargo, go, pip, npm
 
 | Variable | Description | Default |
 |----------|-------------|---------|
+| `ZAP_PARALLEL_DOWNLOADS` | Simultaneous downloads (apt archives, AUR PKGBUILDs). `1` turns parallel downloads off | `8` |
+| `ZAP_DISABLE_UPDATE_CHECK` | Don't check GitHub for a newer zap | unset |
+| `GITHUB_TOKEN` / `GH_TOKEN` | Used for release lookups if set (avoids GitHub's anonymous rate limit) | unset |
 | `ZAP_INSTALL_DIR` | Installation directory for the install script | `~/.local/bin` |
 
 ## Examples
@@ -386,8 +435,7 @@ sudo rm /usr/local/bin/zap
 ## Development
 
 ### Requirements
-- Rust 1.70+
-- OpenSSL development libraries
+- Rust (stable). No OpenSSL needed: TLS is rustls, so cross-compiling just works.
 
 ### Building
 ```bash
@@ -400,16 +448,22 @@ cargo build --release
 # Run tests
 cargo test
 
-# Run with logging
-RUST_LOG=debug cargo run
+# Benchmark apt's parallel prefetch (writes into /var/cache/apt/archives via sudo)
+ZAP_BENCH_PKG=gimp cargo test --release prefetch_bench -- --ignored --nocapture
 ```
 
 ### Project Structure
 ```
 src/
-├── main.rs              # CLI entry point
+├── main.rs              # CLI entry point, update/remove flows
+├── download.rs          # Parallel, checksum-verified downloads
+├── update.rs            # zap self-update + background release check
+├── search.rs            # Relevance ranking shared by all backends
 ├── backend/
 │   ├── mod.rs           # PackageManager trait
+│   ├── util.rs          # PATH lookup, version comparison, shared helpers
+│   ├── multi.rs         # Cross-manager install / update --all
+│   ├── sudo.rs          # One sudo prompt per session
 │   ├── detect.rs        # OS detection
 │   ├── bootstrap.rs     # Package-manager/runtime bootstrap helpers
 │   ├── apt.rs           # Debian/Ubuntu backend
@@ -446,9 +500,11 @@ Contributions are welcome! Please feel free to submit a Pull Request.
 To add support for a new package manager:
 
 1. Create a new file in `src/backend/` (e.g., `newpm.rs`)
-2. Implement the `PackageManager` trait
-3. Add the module to `src/backend/mod.rs`
-4. Add the backend choice to `main.rs`
+2. Implement the `PackageManager` trait. `check_updates` must parse the manager's own
+   "outdated" listing in one call (no process or request per package), fill
+   `extra.current_version`, and `update(&[])` means "upgrade everything"
+3. Keep output parsing in pure functions with unit tests on real sample output
+4. Add the module to `src/backend/mod.rs`, the choice to `main.rs` and `multi.rs`
 5. Update OS detection in `detect.rs` if needed
 
 ## License
