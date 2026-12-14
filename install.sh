@@ -42,7 +42,7 @@ warn() {
 }
 
 error() {
-    echo -e "${RED}error:${NC} $1"
+    echo -e "${RED}error:${NC} $1" >&2
     exit 1
 }
 

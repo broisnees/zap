@@ -370,10 +370,8 @@ impl PackageManager for AptBackend {
     }
 
     async fn remove(&self, packages: &[String]) -> Result<Vec<InstallResult>> {
-        let mut args = vec!["apt-get", "remove"];
-        if crate::backend::bootstrap::auto_approve() {
-            args.push("-y");
-        }
+        // zap already asked; don't let apt ask again on the same terminal.
+        let mut args = vec!["apt-get", "remove", "-y"];
         args.extend(packages.iter().map(String::as_str));
         let status = sudo::run_sudo(&args).context("Failed to run apt-get remove")?;
         Ok(batch_results(packages, &status, "apt remove"))
@@ -558,9 +556,11 @@ fn already_cached(path: &Path, size: u64) -> bool {
 }
 
 fn staging_dir() -> Result<PathBuf> {
+    // Per-user cache only: never a shared /tmp path another user could
+    // pre-seed with symlinks (this code may run with root privileges).
     let dir = directories::ProjectDirs::from("com", "zap", "zap")
         .map(|d| d.cache_dir().join("apt"))
-        .unwrap_or_else(|| std::env::temp_dir().join("zap-apt"));
+        .context("No home directory for zap's cache")?;
     std::fs::create_dir_all(&dir)
         .with_context(|| format!("Failed to create {}", dir.display()))?;
     Ok(dir)

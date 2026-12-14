@@ -195,6 +195,8 @@ async fn fetch_with_retry(
         match fetch_once(client, item, bar, &mut counted).await {
             Ok(()) => return Ok(()),
             Err(e) => {
+                // Never leave a half-written file behind, whatever failed.
+                let _ = tokio::fs::remove_file(part_path(&item.dest)).await;
                 // Un-count partial progress so the bar stays honest on retry.
                 bar.set_position(bar.position().saturating_sub(counted));
                 last_err = Some(e);
@@ -223,7 +225,13 @@ async fn fetch_once(
         tokio::fs::create_dir_all(parent).await.ok();
     }
     let part = part_path(&item.dest);
-    let mut file = tokio::fs::File::create(&part)
+    // Remove whatever is there (incl. a symlink) and create a new file
+    // exclusively, so we never write through a pre-planted link.
+    let _ = tokio::fs::remove_file(&part).await;
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&part)
         .await
         .with_context(|| format!("Failed to create {}", part.display()))?;
 

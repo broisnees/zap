@@ -21,12 +21,15 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Linux builds use the oldest supported runner image: the binary
+          # needs glibc >= the build host's, so 22.04 (glibc 2.35) keeps
+          # Debian 12, Ubuntu 22.04 and RHEL 9 working.
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
+            os: ubuntu-22.04
             archive: tar.gz
           # Native ARM runner (free for public repos): no cross toolchain.
           - target: aarch64-unknown-linux-gnu
-            os: ubuntu-24.04-arm
+            os: ubuntu-22.04-arm
             archive: tar.gz
           - target: x86_64-apple-darwin
             os: macos-latest

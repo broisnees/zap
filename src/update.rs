@@ -183,12 +183,11 @@ pub async fn run_self_update(opts: SelfUpdateOptions) -> Result<()> {
     })?;
     let asset = asset_name(triple);
 
-    let work = std::env::temp_dir().join(format!("zap-update-{}", std::process::id()));
+    let work = private_temp_dir()?;
     let _guard = RemoveOnDrop(work.clone());
-    std::fs::create_dir_all(&work).context("Failed to create a temporary directory")?;
 
     // Checksum first (tiny), so the archive download can verify while streaming.
-    let checksum = fetch_checksum(&release, &asset).await;
+    let checksum = fetch_checksum(&release, &asset).await?;
     if checksum.is_none() {
         println!(
             "  {} no published checksum for {asset}; relying on HTTPS only",
@@ -263,14 +262,37 @@ fn refuse_managed_install(exe: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn fetch_checksum(release: &ReleaseInfo, asset: &str) -> Option<Checksum> {
-    let client = api_client(Duration::from_secs(15)).ok()?;
-    let resp = client.get(release.asset_url("checksums.txt")).send().await.ok()?;
-    if !resp.status().is_success() {
-        return None;
+/// `Ok(None)` only when the release genuinely publishes no checksum file.
+/// A checksum file that exists but can't be fetched, or doesn't list our
+/// asset, is an error: never silently downgrade to "no verification".
+async fn fetch_checksum(release: &ReleaseInfo, asset: &str) -> Result<Option<Checksum>> {
+    let listed = release.assets.iter().any(|a| a.name == "checksums.txt");
+    if release.has_asset_list() && !listed {
+        return Ok(None);
     }
-    let body = resp.text().await.ok()?;
-    parse_checksums(&body, asset).map(Checksum::Sha256)
+    let client = api_client(Duration::from_secs(20))?;
+    let resp = client
+        .get(release.asset_url("checksums.txt"))
+        .send()
+        .await
+        .context("Could not download checksums.txt")?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND && !listed {
+        return Ok(None);
+    }
+    if !resp.status().is_success() {
+        bail!("Could not download checksums.txt ({})", resp.status());
+    }
+    let body = resp.text().await.context("Could not read checksums.txt")?;
+    match parse_checksums(&body, asset) {
+        Some(h) => Ok(Some(Checksum::Sha256(h))),
+        None => bail!("checksums.txt has no entry for {asset}; refusing to install an unverified binary"),
+    }
+}
+
+/// A fresh, private (0700) temp directory with an unpredictable name, created
+/// exclusively — another local user can't pre-create or swap files in it.
+fn private_temp_dir() -> Result<PathBuf> {
+    crate::backend::util::private_temp_dir("zap-update")
 }
 
 /// Find `asset` in a `sha256sum`-style file. Release CI writes paths like
@@ -350,7 +372,9 @@ fn verify_runs(bin: &Path, expected: &str) -> Result<()> {
         .output()
         .context("The downloaded zap does not run on this system")?;
     let text = String::from_utf8_lossy(&out.stdout);
-    if !out.status.success() || !text.contains(expected) {
+    // "zap 0.4.1" — compare the version token exactly ("0.4.10" ≠ "0.4.1").
+    let reported = text.split_whitespace().nth(1).unwrap_or("").trim_start_matches('v');
+    if !out.status.success() || reported != expected {
         bail!(
             "The downloaded zap reported {:?}, expected v{expected}; keeping the current version",
             text.trim()
@@ -517,6 +541,17 @@ pub fn spawn_background_check() -> Option<tokio::task::JoinHandle<()>> {
     if !older_than(&file, CHECK_INTERVAL) {
         return None;
     }
+    // Record the attempt up front: if this check doesn't finish before the
+    // command does (slow/blocked network), the next runs won't all retry and
+    // wait again — at most one attempt per hour.
+    let attempted = cache_dir()?.join("update-attempted");
+    if !older_than(&attempted, Duration::from_secs(60 * 60)) {
+        return None;
+    }
+    if let Some(dir) = attempted.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(&attempted, b"");
     Some(tokio::spawn(async move {
         match latest_release(Duration::from_secs(5)).await {
             Ok(r) => remember_latest(&r.tag_name),

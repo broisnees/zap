@@ -167,6 +167,33 @@ pub fn is_newer(candidate: &str, installed: &str) -> bool {
     version_cmp(candidate, installed) == std::cmp::Ordering::Greater
 }
 
+/// Create a fresh 0700 directory under the system temp dir with an
+/// unpredictable name (no symlink/pre-creation races in shared /tmp).
+pub fn private_temp_dir(prefix: &str) -> anyhow::Result<std::path::PathBuf> {
+    use anyhow::Context;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    for attempt in 0..16u32 {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let mut seed = <sha2::Sha256 as sha2::Digest>::new();
+        sha2::Digest::update(&mut seed, format!("{}-{nanos}-{attempt}", std::process::id()));
+        let tag: String = sha2::Digest::finalize(seed).iter().take(8).map(|b| format!("{b:02x}")).collect();
+        let dir = std::env::temp_dir().join(format!("{prefix}-{tag}"));
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).context("Failed to create a temporary directory"),
+        }
+    }
+    anyhow::bail!("Failed to create a unique temporary directory")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

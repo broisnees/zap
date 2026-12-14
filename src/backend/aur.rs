@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use serde::Deserialize;
 use colored::Colorize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -432,34 +432,36 @@ impl AurBackend {
     /// Resolve the AUR packages `package` needs, level by level: each level's
     /// PKGBUILDs download in parallel and each level costs one `pacman -T`,
     /// one `pacman -Si` and one batched AUR RPC call — not a process and two
-    /// HTTP requests per dependency. Returns dependencies in build order
-    /// (deepest first); every returned package's snapshot is already unpacked.
+    /// HTTP requests per dependency. Returns dependencies in build order (a
+    /// topological order: every package comes after the AUR packages it
+    /// needs); every returned package's snapshot is already unpacked.
     async fn resolve_aur_dependencies(&self, package: &Package) -> Result<Vec<Package>> {
         let mut visited: HashSet<String> = HashSet::from([package.name.clone()]);
-        let mut levels: Vec<Vec<Package>> = Vec::new();
+        let mut edges: HashMap<String, Vec<String>> = HashMap::new();
+        let mut found: HashMap<String, Package> = HashMap::new();
         let mut frontier = vec![package.clone()];
 
         let mut first = true;
         while !frontier.is_empty() {
-            let mut ready = Vec::new();
             let mut dep_names: Vec<String> = Vec::new();
+            let mut fetched_any = false;
             for (pkg, res) in self.fetch_snapshots(&frontier).await {
                 match res.and_then(|dir| self.parse_pkgbuild_dependencies(&dir)) {
                     Ok(deps) => {
-                        dep_names.extend(deps);
-                        ready.push(pkg);
+                        dep_names.extend(deps.iter().cloned());
+                        edges.insert(pkg.name.clone(), deps);
+                        if !first {
+                            found.insert(pkg.name.clone(), pkg);
+                        }
+                        fetched_any = true;
                     }
                     Err(e) => eprintln!("  {} {}: {e}", "!".yellow(), pkg.name),
                 }
             }
-            if first {
-                if ready.is_empty() {
-                    anyhow::bail!("Could not download the PKGBUILD for {}", package.name);
-                }
-                first = false;
-            } else {
-                levels.push(ready);
+            if first && !fetched_any {
+                anyhow::bail!("Could not download the PKGBUILD for {}", package.name);
             }
+            first = false;
 
             dep_names.sort();
             dep_names.dedup();
@@ -480,15 +482,7 @@ impl AurBackend {
             };
         }
 
-        let mut order = Vec::new();
-        for level in levels.into_iter().rev() {
-            for p in level {
-                if !order.iter().any(|o: &Package| o.name == p.name) {
-                    order.push(p);
-                }
-            }
-        }
-        Ok(order)
+        Ok(topo_order(&package.name, &edges, found))
     }
 
     /// Build and install one package from its already-unpacked snapshot.
@@ -556,20 +550,6 @@ impl AurBackend {
         self.build_package(package, false)
     }
 
-    /// Updates for repo packages (`name old -> new`), without a partial sync:
-    /// `checkupdates` uses a private DB copy; otherwise sync then `-Qu`.
-    fn repo_updates(&self) -> Vec<Package> {
-        let output = if super::util::command_exists("checkupdates") {
-            Command::new("checkupdates").env("LC_ALL", "C").output()
-        } else {
-            let _ = sudo::run_sudo_output(&["pacman", "-Sy"]);
-            Command::new("pacman").args(["-Qu"]).env("LC_ALL", "C").output()
-        };
-        output
-            .map(|o| parse_arrow_updates(&String::from_utf8_lossy(&o.stdout)))
-            .unwrap_or_default()
-    }
-
     /// Foreign (AUR) packages whose AUR version is newer than the installed one.
     async fn aur_updates(&self) -> Result<Vec<Package>> {
         let installed = self.list_installed()?;
@@ -594,39 +574,70 @@ impl AurBackend {
     }
 }
 
-/// Files makepkg produced for this build (`pkgname-ver-rel-arch.pkg.tar.*`),
-/// excluding signatures and `-debug` packages.
-fn built_packages(dir: &Path, package: &Package) -> Result<Vec<PathBuf>> {
-    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| {
-            let n = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            n.contains(".pkg.tar") && !n.ends_with(".sig") && !n.contains("-debug-")
-        })
-        .collect();
-    // Prefer the package itself when a split PKGBUILD built several.
-    let own: Vec<PathBuf> = files
-        .iter()
-        .filter(|p| {
-            p.file_name()
-                .map(|n| n.to_string_lossy().starts_with(&format!("{}-", package.name)))
-                .unwrap_or(false)
-        })
-        .cloned()
-        .collect();
-    if !own.is_empty() {
-        files = own;
+/// Post-order DFS from `root` over the AUR dependency graph: each package is
+/// emitted after everything it depends on. Names with no entry in `found`
+/// (repo packages, the root itself) are walked but not emitted; cycles are
+/// broken at the back edge, as makepkg would fail on them anyway.
+fn topo_order(
+    root: &str,
+    edges: &HashMap<String, Vec<String>>,
+    mut found: HashMap<String, Package>,
+) -> Vec<Package> {
+    fn visit(
+        name: &str,
+        edges: &HashMap<String, Vec<String>>,
+        seen: &mut HashSet<String>,
+        out: &mut Vec<String>,
+    ) {
+        if !seen.insert(name.to_string()) {
+            return;
+        }
+        for dep in edges.get(name).into_iter().flatten() {
+            visit(dep, edges, seen, out);
+        }
+        out.push(name.to_string());
     }
+    let mut names = Vec::new();
+    visit(root, edges, &mut HashSet::new(), &mut names);
+    names.into_iter().filter_map(|n| found.remove(&n)).collect()
+}
+
+/// The package file makepkg just built for `package`. `makepkg --packagelist`
+/// prints the exact paths for the current PKGBUILD version, honouring
+/// PKGDEST and PKGEXT from makepkg.conf, so stale builds and sibling split
+/// packages (`foo` vs `foo-git`) can't be picked by mistake.
+fn built_packages(dir: &Path, package: &Package) -> Result<Vec<PathBuf>> {
+    let out = Command::new("makepkg")
+        .current_dir(dir)
+        .arg("--packagelist")
+        .stderr(Stdio::null())
+        .output()
+        .context("Failed to run makepkg --packagelist")?;
+    let listed = String::from_utf8_lossy(&out.stdout);
+    let wanted = select_built(&listed, &package.name);
+    let files: Vec<PathBuf> = wanted.into_iter().map(PathBuf::from).filter(|p| p.exists()).collect();
     if files.is_empty() {
         anyhow::bail!("makepkg produced no package for {}", package.name);
     }
-    // Older builds may linger in the directory; the one makepkg just wrote
-    // is the most recently modified (version strings don't sort lexically).
-    let newest = files
-        .into_iter()
-        .max_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
-        .expect("non-empty");
-    Ok(vec![newest])
+    Ok(files)
+}
+
+/// From `makepkg --packagelist` output, the file(s) whose pkgname is exactly
+/// `name`. File names are `pkgname-pkgver-pkgrel-arch.pkg.tar.*`; pkgver,
+/// pkgrel and arch contain no dashes, so pkgname is everything before the
+/// last three dash-separated fields.
+fn select_built<'a>(listed: &'a str, name: &str) -> Vec<&'a str> {
+    listed
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            let file = line.rsplit('/').next().unwrap_or(line);
+            let Some(stem) = file.split(".pkg.tar").next() else { return false };
+            let mut parts = stem.rsplitn(4, '-');
+            let (_arch, _rel, _ver) = (parts.next(), parts.next(), parts.next());
+            parts.next() == Some(name)
+        })
+        .collect()
 }
 
 /// pacman's own `vercmp` when available, else a close approximation.
@@ -637,24 +648,6 @@ fn vercmp_newer(candidate: &str, installed: &str) -> bool {
         }
     }
     is_newer(candidate, installed)
-}
-
-/// `name old -> new` lines (checkupdates / pacman -Qu).
-fn parse_arrow_updates(output: &str) -> Vec<Package> {
-    output
-        .lines()
-        .filter_map(|line| {
-            let mut f = line.split_whitespace();
-            let (name, old, arrow, new) = (f.next()?, f.next()?, f.next()?, f.next()?);
-            if arrow != "->" {
-                return None;
-            }
-            let mut pkg = Package::new(name, new);
-            pkg.installed = true;
-            pkg.extra.current_version = Some(old.to_string());
-            Some(pkg)
-        })
-        .collect()
 }
 
 #[async_trait]
@@ -820,10 +813,8 @@ impl PackageManager for AurBackend {
     }
 
     async fn remove(&self, packages: &[String]) -> Result<Vec<InstallResult>> {
-        let mut args = vec!["pacman", "-Rns"];
-        if crate::backend::bootstrap::auto_approve() {
-            args.push("--noconfirm");
-        }
+        // zap already asked; don't let pacman ask again.
+        let mut args = vec!["pacman", "-Rns", "--noconfirm"];
         args.extend(packages.iter().map(String::as_str));
         let status = sudo::run_sudo(&args).context("Failed to run pacman -Rns")?;
         Ok(batch_results(packages, &status, "pacman -Rns"))
@@ -861,7 +852,7 @@ impl PackageManager for AurBackend {
     /// Repo and AUR updates together, so `zap update` on Arch covers the
     /// whole system. Repo entries have no `aur_url_path`.
     async fn check_updates(&self) -> Result<Vec<Package>> {
-        let repo = tokio::task::block_in_place(|| self.repo_updates());
+        let repo = tokio::task::block_in_place(super::pacman::repo_updates);
         let mut all = repo;
         all.extend(self.aur_updates().await?);
         Ok(all)
@@ -891,14 +882,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_checkupdates_output() {
-        let out = "linux 6.6.1.arch1-1 -> 6.6.2.arch1-1\nfirefox 120.0-1 -> 120.0.1-1\nnoise line\n";
-        let u = parse_arrow_updates(out);
-        assert_eq!(u.len(), 2);
-        assert_eq!(u[0].name, "linux");
-        assert_eq!(u[0].version, "6.6.2.arch1-1");
-        assert_eq!(u[0].extra.current_version.as_deref(), Some("6.6.1.arch1-1"));
-        assert!(u[0].extra.aur_url_path.is_none());
+    fn selects_exact_split_package() {
+        let listed = "/home/u/pkgs/foo-1.0-1-x86_64.pkg.tar.zst\n\
+/home/u/pkgs/foo-git-1.0-1-x86_64.pkg.tar.zst\n\
+/home/u/pkgs/foo-debug-1.0-1-x86_64.pkg.tar.zst\n";
+        assert_eq!(select_built(listed, "foo"), vec!["/home/u/pkgs/foo-1.0-1-x86_64.pkg.tar.zst"]);
+        assert_eq!(select_built(listed, "foo-git"), vec!["/home/u/pkgs/foo-git-1.0-1-x86_64.pkg.tar.zst"]);
+        assert!(select_built(listed, "bar").is_empty());
+    }
+
+    #[test]
+    fn orders_dependencies_before_dependents() {
+        // root -> a, b; a -> b; b -> c (repo pkg, not in found)
+        let edges: HashMap<String, Vec<String>> = [
+            ("root", vec!["a", "b"]),
+            ("a", vec!["b"]),
+            ("b", vec!["c"]),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.into_iter().map(String::from).collect()))
+        .collect();
+        let found: HashMap<String, Package> =
+            ["a", "b"].into_iter().map(|n| (n.to_string(), Package::new(n, "1"))).collect();
+        let order: Vec<String> = topo_order("root", &edges, found).into_iter().map(|p| p.name).collect();
+        assert_eq!(order, vec!["b", "a"]);
     }
 
     #[test]

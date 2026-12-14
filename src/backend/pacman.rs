@@ -183,38 +183,7 @@ impl PackageManager for PacmanBackend {
     }
 
     async fn check_updates(&self) -> Result<Vec<Package>> {
-        // `checkupdates` (pacman-contrib) syncs into a private copy of the
-        // databases: no root, and it never leaves the system half-synced.
-        if command_exists("checkupdates") {
-            let output = Command::new("checkupdates")
-                .output()
-                .context("Failed to run checkupdates")?;
-            // 0 = updates listed, 2 = none, anything else is an error.
-            return match output.status.code() {
-                Some(0) => Ok(parse_qu(&String::from_utf8_lossy(&output.stdout))),
-                Some(2) => Ok(vec![]),
-                _ => anyhow::bail!(
-                    "checkupdates failed: {}",
-                    String::from_utf8_lossy(&output.stderr).trim()
-                ),
-            };
-        }
-
-        println!("--> Syncing package databases (install pacman-contrib to skip this)...");
-        let sync = sudo::run_sudo_output(&["pacman", "-Sy"])?;
-        if !sync.status.success() {
-            anyhow::bail!(
-                "pacman -Sy failed: {}",
-                String::from_utf8_lossy(&sync.stderr).trim()
-            );
-        }
-
-        // `pacman -Qu` exits 1 when nothing is out of date.
-        let output = Command::new("pacman")
-            .args(["-Qu"])
-            .output()
-            .context("Failed to check for updates")?;
-        Ok(parse_qu(&String::from_utf8_lossy(&output.stdout)))
+        Ok(repo_updates())
     }
 
     async fn update(&self, packages: &[Package]) -> Result<Vec<InstallResult>> {
@@ -283,6 +252,75 @@ fn has_parallel_downloads(conf: &str) -> bool {
         line.strip_prefix("ParallelDownloads")
             .is_some_and(|rest| rest.trim_start().starts_with('='))
     })
+}
+
+/// Pending repo upgrades without touching the system's sync databases.
+///
+/// `pacman -Sy` on its own followed by a later `pacman -S foo` is a partial
+/// upgrade, which Arch does not support. So: `checkupdates` (pacman-contrib)
+/// if present, else sync a private copy of the databases under fakeroot,
+/// else report nothing and say how to enable the check. `zap update` itself
+/// always runs a full `pacman -Syu`, so updates are never missed there.
+pub(crate) fn repo_updates() -> Vec<Package> {
+    if command_exists("checkupdates") {
+        // Exit 2 means "no updates"; stdout is empty then.
+        return Command::new("checkupdates")
+            .env("LC_ALL", "C")
+            .stderr(Stdio::null())
+            .output()
+            .map(|o| parse_qu(&String::from_utf8_lossy(&o.stdout)))
+            .unwrap_or_default();
+    }
+    if command_exists("fakeroot") {
+        match private_db_updates() {
+            Ok(pkgs) => return pkgs,
+            Err(e) => eprintln!("{} could not check repo updates: {e:#}", "warning:".yellow()),
+        }
+    } else {
+        eprintln!(
+            "{} install pacman-contrib to list repo updates without root (zap update still upgrades everything)",
+            "note:".cyan()
+        );
+    }
+    Vec::new()
+}
+
+/// What `checkupdates` does: copy the sync DBs into a private dbpath, link
+/// the real local DB, refresh the copy, and ask `-Qu` against it.
+fn private_db_updates() -> Result<Vec<Package>> {
+    const DBPATH: &str = "/var/lib/pacman";
+    let dir = util::private_temp_dir("zap-pacman")?;
+    let result = (|| -> Result<Vec<Package>> {
+        let sync = dir.join("sync");
+        std::fs::create_dir(&sync)?;
+        // Seed with the current DBs so the refresh only downloads what changed.
+        if let Ok(entries) = std::fs::read_dir(format!("{DBPATH}/sync")) {
+            for entry in entries.flatten() {
+                let _ = std::fs::copy(entry.path(), sync.join(entry.file_name()));
+            }
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(format!("{DBPATH}/local"), dir.join("local"))?;
+        let db = dir.to_string_lossy().to_string();
+        let status = Command::new("fakeroot")
+            .args(["--", "pacman", "-Sy", "--dbpath", &db, "--logfile", "/dev/null"])
+            .env("LC_ALL", "C")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .context("failed to run fakeroot pacman -Sy")?;
+        if !status.success() {
+            anyhow::bail!("pacman -Sy on a private database failed");
+        }
+        let out = Command::new("pacman")
+            .args(["-Qu", "--dbpath", &db])
+            .env("LC_ALL", "C")
+            .output()
+            .context("failed to run pacman -Qu")?;
+        Ok(parse_qu(&String::from_utf8_lossy(&out.stdout)))
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    result
 }
 
 /// Parse `checkupdates` / `pacman -Qu` lines: `name old -> new [ignored]`.
